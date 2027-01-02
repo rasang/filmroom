@@ -23,6 +23,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    if idx >= arrayLength(&data) || arrayLength(&max_raw_buf) == 0u { return; }
     let max_raw = max_raw_buf[0];
     if max_raw == 0.0 {
         data[idx] = 0.0;

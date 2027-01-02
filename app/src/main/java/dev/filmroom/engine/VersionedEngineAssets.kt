@@ -64,9 +64,11 @@ internal object VersionedEngineAssets {
     }?.revision
     /** Optional work never installs files, waits for the installer, or hashes
      * the APK. The current process already verified this immutable snapshot. */
-    fun preparedForPrewarm():File? {
+    fun preparedForPrewarm(context:Context?=null):File? {
         if(!mutex.tryLock())return null
-        return try {cached?.takeIf{it.root.isDirectory}?.root} finally {mutex.unlock()}
+        return try {
+            cached?.takeIf{(context==null || it.application===context.applicationContext) && it.previewReady()}?.root
+        } finally {mutex.unlock()}
     }
     suspend fun prepare(context:Context):File=mutex.withLock {
         val job=currentCoroutineContext()

@@ -147,7 +147,10 @@ impl Keys {
         // may differ. Keep the original extent, seed, optical model and color.
         let mut p = c.params.clone();
         p.brightness_ev = 0.;
-        let linear = digest(&serde_json::to_vec(&(&p, &pipe.params.camera, shape)).ok()?, b"linear");
+        // The full-frame budget can switch the selected gamut and physical
+        // endpoints even if the visible proof rectangle remains identical.
+        let linear = digest(&serde_json::to_vec(&(&p, &pipe.params.camera, shape,
+            c.memory_budget_bytes)).ok()?, b"linear-v2");
         // The full-resolution maximum precedes camera diffusion. Include
         // the actual source/assets, pitch, calibration, AE, device, mode and
         // highlight controls even when no camera filter is installed.
@@ -182,7 +185,10 @@ impl Keys {
                 return None;
             }
             let grid = [plan.small_w, plan.small_h, plan.d];
-            let front = digest(&serde_json::to_vec(&(p, optics, grid, highlight)).ok()?, b"front");
+            // At a different full-frame budget the same camera grid may
+            // follow the resident shader's f32 reduction and accumulation.
+            let front = digest(&serde_json::to_vec(&(p, optics, grid, highlight,
+                (c.memory_budget_bytes / super::MIB).min(512))).ok()?, b"front-v2");
             // A new positive mix weight is legal only when the unblended
             // kernel (including actual device coefficients) is identical.
             let mut h = Sha256::new();
@@ -567,6 +573,18 @@ mod tests {
         let current=keys(&c,&pipe);
         assert_ne!(current.linear,b.linear);
         assert_ne!(current.camera.unwrap().scatter,b.camera.unwrap().scatter);
+    }
+
+    #[test]
+    fn original_budget_changes_invalidate_front_and_field_precision() {
+        let (mut c, pipe) = fixture();
+        c.memory_budget_bytes = 512 * crate::detail::MIB;
+        let large = keys(&c, &pipe);
+        c.memory_budget_bytes = 384 * crate::detail::MIB;
+        let small = keys(&c, &pipe);
+        assert_ne!(large.camera.unwrap().front, small.camera.unwrap().front);
+        assert_ne!(large.camera.unwrap().scatter, small.camera.unwrap().scatter);
+        assert_ne!(large.linear, small.linear);
     }
 
     #[test]

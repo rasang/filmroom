@@ -16,7 +16,13 @@ internal data class DiagnosticEvent(
     val outcome: Outcome? = null, val error: ErrorCode? = null, val info: SafeInfo = SafeInfo(),
 ) {
     fun line(): String {
-        val fields = info.fields().entries.joinToString(";") { "${it.key}=${it.value}" }
+        val values = info.fields()
+        val compact = info.exportStageTimes.isNotEmpty() &&
+            values.entries.sumOf { it.key.length + it.value.length + 2 } > 3500
+        val fields = values.entries.joinToString(";") {
+            val key = if (compact) ExportStageTime.diskKey(it.key) else it.key
+            "$key=${it.value}"
+        }
         val body = listOf("1", wallMs, elapsedMs, run, sequence, operationId, operation.name, stage.name,
             outcome?.name ?: "-", error?.name ?: "-", fields).joinToString("\t")
         return body + "\t" + CRC32().apply { update(body.toByteArray(Charsets.UTF_8)) }.value.toString(16) + "\n"

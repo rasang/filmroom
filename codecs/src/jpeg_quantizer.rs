@@ -3,15 +3,20 @@
 use crate::output_color::OutputColorSpace;
 use std::sync::OnceLock;
 
-// The key is the exponent and top ten mantissa bits of a positive f32.
+// The key is the exponent and top eight mantissa bits of a positive f32.
 // Use 24 octaves [2^-24, 1), including more buckets near black. Both
 // sRGB and Display P3 have the same transfer function (different ICCs).
-const SHIFT: u32 = 13;
+// Store the floor code and the in-bucket transition in one packed word.
+// Every transfer used by the encoder crosses at most one threshold per
+// bucket. A future steeper transfer is handled by the uncommon MULTI path.
+const SHIFT: u32 = 15;
+const MULTI: u32 = 1 << 31;
+const MASK: u32 = (1 << SHIFT) - 1;
 const FIRST: u32 = (127 - 24) << (23 - SHIFT);
 const END: u32 = 127 << (23 - SHIFT);
 
 struct QuantizerTables {
-    table: Box<[u8]>,
+    table: Box<[u32]>,
     // Exact smallest f32 bit patterns in (0.0, 1.0] whose rounded byte is >= code (1..=255).
     thresholds: [u32; 255],
 }
@@ -43,7 +48,11 @@ fn build_tables(space: OutputColorSpace) -> QuantizerTables {
     let table = (FIRST..END)
         .map(|key| {
             while code < 255 && thresholds[code] <= key << SHIFT { code += 1; }
-            code as u8
+            let start = key << SHIFT;
+            let end = start + (1 << SHIFT);
+            let cut = thresholds.get(code).copied().unwrap_or(end).min(end);
+            let multi = thresholds.get(code + 1).is_some_and(|&second| second < end);
+            code as u32 | ((cut - start) << 8) | if multi { MULTI } else { 0 }
         })
         .collect();
     QuantizerTables { table, thresholds }
@@ -51,7 +60,7 @@ fn build_tables(space: OutputColorSpace) -> QuantizerTables {
 
 #[derive(Clone, Copy)]
 pub(super) struct Quantizer {
-    table: &'static [u8],
+    table: &'static [u32],
     thresholds: &'static [u32; 255],
 }
 
@@ -79,10 +88,15 @@ impl Quantizer {
             return 255;
         }
         let bits = v.to_bits();
-        let key = (bits >> SHIFT).saturating_sub(FIRST) as usize;
-        let mut code = self.table[key] as usize;
-        while code < 255 && bits >= self.thresholds[code] { code += 1; }
-        code as u8
+        // A positive subnormal or a value below 2^-24 is always code zero.
+        let Some(key) = (bits >> SHIFT).checked_sub(FIRST) else { return 0 };
+        let packed = self.table[key as usize];
+        let mut code = packed as u8;
+        if packed & MULTI == 0 {
+            return code + u8::from((bits & MASK) >= (packed >> 8));
+        }
+        while code < 255 && bits >= self.thresholds[code as usize] { code += 1; }
+        code
     }
 }
 
@@ -93,6 +107,8 @@ mod tests {
     fn every_bucket_edge_and_transfer_break_uses_the_reference_byte() {
         for space in [OutputColorSpace::Srgb, OutputColorSpace::DisplayP3, OutputColorSpace::AdobeRgb] {
             let q = Quantizer::new(space);
+            assert!(q.table.iter().all(|entry| entry & MULTI == 0));
+            assert_eq!(q.table.len() * 4, 24 * 1024);
             let check = |v| assert_eq!(q.byte(v), (space.encode(v) * 255.).round() as u8, "{space:?} {v}");
             for key in FIRST..=END {
                 let bits = key << SHIFT;

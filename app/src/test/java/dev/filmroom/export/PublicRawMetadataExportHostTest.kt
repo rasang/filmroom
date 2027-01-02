@@ -10,6 +10,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import androidx.test.core.app.ApplicationProvider
+import dev.filmroom.ArchivedToolbarBorders
 import dev.filmroom.codec.*
 import dev.filmroom.engine.*
 import dev.filmroom.io.*
@@ -90,14 +91,20 @@ class PublicRawMetadataExportHostTest {
    val uri=Uri.parse("content://dev.filmroom.public-raw/${source.name}")
    shadowOf(app.contentResolver).registerInputStream(uri,source.inputStream())
    val loaded=repository.import(uri,128)
+   val archived=ArchivedToolbarBorders()
    try {
     assertNotNull(loaded.source.linearFile)
     val snapshot=JSONObject(loaded.source.photoMetadata.toJson())
     for(border in listOf(false,true)) {
-     var queue=ExportQueue(app)
+     // The retained stock images are fixtures. Unframed jobs keep the production provider.
+     fun openQueue()=if(border)ExportQueue(app,borderProvider=archived)else ExportQueue(app)
+     var queue=openQueue()
      val job=queue.enqueue(loaded.source,EditorState(filmBorder=border),ExportFormat.JPEG,320,95)
      queue.store.update(job.copy(state=ExportJobState.PAUSED))
-     queue=ExportQueue(app)
+     assertEquals(border,job.border!=null)
+     archived.clearCache()
+     queue=openQueue()
+     assertEquals(job.border,queue.store.get(job.id)!!.border)
      assertEquals(snapshot.toString(),queue.store.get(job.id)!!.photoMetadata)
      queue.retry(job.id)
      withTimeout(180000){queue.runPending{}}
@@ -135,7 +142,7 @@ class PublicRawMetadataExportHostTest {
      report.put(JSONObject().put("source",source.name).put("sourceMime",loaded.source.mimeType).put("sourceWidth",loaded.source.originalWidth).put("sourceHeight",loaded.source.originalHeight).put("border",border).put("snapshot",snapshot).put("finalExif",read).put("dateTaken",expectedTime ?: JSONObject.NULL).put("output",jpeg.path).put("width",done.outputWidth).put("height",done.outputHeight))
      File(out,"readback.json").writeText(report.toString(2))
     }
-   } finally {loaded.preview.recycle();repository.discard(loaded.source)}
+   } finally {archived.close();loaded.preview.recycle();repository.discard(loaded.source)}
   }
   } finally {TimeZone.setDefault(previousZone)}
  }

@@ -185,7 +185,9 @@ class RegionScheduler(
             val promoting=idleFlight && (!paused || grid?.patchOnly==true) && !token.get() && k==key && view!=null &&
                 flight?.output?.intersects(view)==true
             if(promoting)idleFlight=false
-            prefetch?.finish(DetailTimingTerminal.STALE)
+            val reason=if(k!=key)DetailRetirementReason.SOURCE_CHANGED else DetailRetirementReason.VIEWPORT_CHANGED
+            prefetch?.finish(DetailTimingTerminal.STALE,reason=reason)
+            viewportTiming?.retiring(reason)
             viewportTiming?.finish(DetailTimingTerminal.STALE)
             viewportTiming=null
             lastError=null
@@ -251,19 +253,20 @@ class RegionScheduler(
     // can promote an in-flight prediction. Signal the worker immediately
     // and retain only already published immutable pixels for a quick return.
     internal fun yieldToInteraction() {
-        setPaused(true)
+        setPaused(true,DetailRetirementReason.INTERACTION)
         if(closed || grid?.patchOnly!=true || !PreviewExperiment.unified())return
         token.set(true)
-        prefetch?.finish(DetailTimingTerminal.CANCELLED)
+        prefetch?.finish(DetailTimingTerminal.CANCELLED,reason=DetailRetirementReason.INTERACTION)
         clearRetry()
     }
 
-    fun setPaused(value:Boolean){
+    fun setPaused(value:Boolean,reason:DetailRetirementReason=DetailRetirementReason.MOTION){
         mainOnly()
         if(closed)return
         if(value && !paused && viewportTiming!=null) {
             // A new DOWN or a parameter edit ends the old stationary clock.
             // Keep already-rendered pixels usable throughout the gesture.
+            viewportTiming?.retiring(reason)
             viewportTiming?.finish(DetailTimingTerminal.STALE)
             viewportTiming=null
             measuredRevision=-1L
@@ -274,7 +277,7 @@ class RegionScheduler(
             queued?.cancelTail()
             // The currently rendering prediction is already paid for. Keep
             // just this one while the next motion sample decides its fate.
-            if(!idleFlight || grid?.patchOnly!=true)prefetch?.finish(DetailTimingTerminal.CANCELLED)
+            if(!idleFlight || grid?.patchOnly!=true)prefetch?.finish(DetailTimingTerminal.CANCELLED,reason=reason)
         }
         else if(alignOnResume)update(checkNotNull(key),demand)
         else pump()
@@ -415,7 +418,12 @@ class RegionScheduler(
         override fun run() {
             if(prefetch!==this)return
             if(closed || paused || !ready || flight!=null || key!=k || drawnRevision!=viewportRevision || !provider.prefetchAllowed()) {
-                finish(DetailTimingTerminal.STALE)
+                finish(DetailTimingTerminal.STALE,reason=when {
+                    closed->DetailRetirementReason.CLOSED
+                    paused->DetailRetirementReason.MOTION
+                    !ready || key!=k || drawnRevision!=viewportRevision->DetailRetirementReason.VIEWPORT_CHANGED
+                    else->DetailRetirementReason.ELIGIBILITY_CHANGED
+                })
                 return
             }
             val now=SystemClock.uptimeMillis()
@@ -450,11 +458,12 @@ class RegionScheduler(
             else main.postDelayed(this,PREFETCH_STEP_MS)
         }
 
-        fun finish(terminal:DetailTimingTerminal,failure:DetailDiagnosticFailure?=null) {
+        fun finish(terminal:DetailTimingTerminal,failure:DetailDiagnosticFailure?=null,reason:DetailRetirementReason?=null) {
             if(prefetch!==this)return
             prefetch=null
             main.removeCallbacks(this)
             if(idleFlight)token.set(true)
+            reason?.let{timing?.retiring(it)}
             timing?.mark(DetailTimingPoint.PREFETCH_END)
             timing?.finish(terminal,failure)
         }
@@ -493,7 +502,7 @@ class RegionScheduler(
     }
 
     private fun fail(error:Throwable?,message:String) {
-        prefetch?.finish(DetailTimingTerminal.RETIRED)
+        prefetch?.finish(DetailTimingTerminal.RETIRED,reason=DetailRetirementReason.PROVIDER_ERROR)
         lastFailure=error
         lastError=message
         viewportTiming?.finish(DetailTimingTerminal.FAILED,error?.let(::detailDiagnosticFailure))
@@ -544,7 +553,7 @@ class RegionScheduler(
         val reason=error?.let(::detailDiagnosticFailure) ?: DetailDiagnosticFailure.INVALID_RESULT
         if(required && reason==DetailDiagnosticFailure.WORKER_BUSY && busyRetries<3) {
             viewportTiming?.increment(DetailNativeMetric.BUSY_RETRIES)
-            val delayMs=50L shl busyRetries++
+            busyRetries++
             retry=retryScope.launch(start=kotlinx.coroutines.CoroutineStart.LAZY) {
                 // A publication tail may outlive every ordinary retry delay.
                 // Await its release without spending retries or holding a worker.
@@ -552,7 +561,15 @@ class RegionScheduler(
                     exportWaits++
                     viewportTiming.awaitExportForDetail()
                 }
-                dev.filmroom.engine.NativeWorkReservations.awaitIdle(delayMs)
+                val waiting=viewportTiming
+                val start=SystemClock.elapsedRealtime()
+                try {
+                    // Do not burn all retries against one uninterrupted hold.
+                    dev.filmroom.engine.NativeWorkReservations.awaitIdle()
+                } finally {
+                    waiting?.increment(DetailNativeMetric.WORKER_BUSY_MS,
+                        (SystemClock.elapsedRealtime()-start).coerceIn(0,604_800_000L).toInt())
+                }
                 retry=null
                 pump()
             }.also{main.post{it.start()}}
@@ -560,7 +577,11 @@ class RegionScheduler(
         }
         val skip=reason==DetailDiagnosticFailure.WORKER_BUSY || reason==DetailDiagnosticFailure.MEMORY_ADMISSION ||
             reason==DetailDiagnosticFailure.MEMORY_PRESSURE || reason==DetailDiagnosticFailure.CANCELLED
-        batch?.finish(if(skip)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,reason)
+        batch?.finish(if(skip)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,reason,when(reason) {
+            DetailDiagnosticFailure.WORKER_BUSY->DetailRetirementReason.WORKER_BUSY
+            DetailDiagnosticFailure.MEMORY_ADMISSION, DetailDiagnosticFailure.MEMORY_PRESSURE->DetailRetirementReason.RESOURCE_PRESSURE
+            else->DetailRetirementReason.PROVIDER_ERROR
+        })
         if(required || reason==DetailDiagnosticFailure.GPU_UNCERTAIN ||
             reason==DetailDiagnosticFailure.GPU_FAILED || reason==DetailDiagnosticFailure.ALLOCATION)fail(error,message)
     }
@@ -676,13 +697,15 @@ class RegionScheduler(
         return next
     }
 
-    override fun close(){
+    override fun close()=retire(DetailRetirementReason.CLOSED)
+    internal fun retire(reason:DetailRetirementReason) {
         mainOnly()
         closed=true
         clearRetry()
         queued?.cancelTail()
         token.set(true)
-        prefetch?.finish(DetailTimingTerminal.RETIRED)
+        prefetch?.finish(DetailTimingTerminal.RETIRED,reason=reason)
+        viewportTiming?.retiring(reason)
         viewportTiming?.finish(DetailTimingTerminal.RETIRED)
         viewportTiming=null
         cache.clear()

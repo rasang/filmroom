@@ -35,8 +35,23 @@ internal open class FinalImageSampling(
         fraction[it]==0.0 && x0[it]==x0[0]+it
     })x0[0]*3 else -1
 
+    // Scoped to the synchronous compose callback. Do not retain one band
+    // across rows or round to float before a partially covered edge is blended.
+    private var sampled: DoubleArray? = null
+    private var sampleOffset = 0
+    fun withSampledRow(values: DoubleArray, offset: Int, compose: () -> Unit) {
+        check(!rotated && sampled == null)
+        sampled = values
+        sampleOffset = offset
+        try { compose() } finally { sampled = null }
+    }
+
     fun copyCropRow(first:FloatArray,second:FloatArray,fy:Double,out:FloatArray) {
         require(out.size==x0.size*3)
+        sampled?.let { values ->
+            for (i in out.indices) out[i] = values[sampleOffset + i].toFloat()
+            return
+        }
         rotatedRow?.let {it.copyInto(out);return}
         if(alignedStart>=0) {
             if(fy==0.0)first.copyInto(out,0,alignedStart,alignedStart+out.size)
@@ -81,6 +96,7 @@ internal open class FinalImageSampling(
         }
     }
     fun sample(first:FloatArray,second:FloatArray,fy:Double,x:Int,channel:Int):Double {
+        sampled?.let { return it[sampleOffset + x * 3 + channel] }
         rotatedRow?.let{return it[x*3+channel].toDouble()}
         val sx=x0[x];val next=minOf(sx+1,sourceWidth-1);val fx=fraction[x]
         val upper=if(fx==0.0)first[sx*3+channel].toDouble()else first[sx*3+channel]*(1-fx)+first[next*3+channel]*fx

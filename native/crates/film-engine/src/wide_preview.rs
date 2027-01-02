@@ -334,6 +334,7 @@ fn snake(cells: &mut [Area]) {
 
 pub(crate) struct Cache {
     pub(crate) work: Work,
+    pub(crate) export_log: bool,
     schedule: Option<Schedule>,
     initial: Option<Area>,
     rows: Rows,
@@ -347,7 +348,7 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub(crate) fn new(budget:u32,fields:u64)->Self {
-        Self { work:Work::default(), schedule:None, initial:None, rows:Rows::default(),
+        Self { work:Work::default(), export_log:false, schedule:None, initial:None, rows:Rows::default(),
             log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget,fields) as usize,
             #[cfg(not(feature = "resource-audit"))]
             packed: Vec::new(),
@@ -398,12 +399,12 @@ impl Cache {
         // A settled wide frame can sit just below the original 240 px
         // crossover. Use the physical route only inside the existing split,
         // and only when it increases usable core area.
-        if self.initial.is_none() && crate::preview_experiment::hd()
-            && !physical && front>=180 && pipe.gpu_physical_components(full[0],full[1]).is_some()
+        if (self.export_log || (self.initial.is_none() && crate::preview_experiment::hd() && front>=180))
+            && !physical && pipe.gpu_physical_components(full[0],full[1]).is_some()
         {
             let halo=pipe.gpu_scattered_raw_halo(full[0],full[1]);
             let width=side.saturating_sub(halo.saturating_add(80).saturating_mul(2)).min(PATCH)/4*4;
-            if width>step {
+            if width>step || (self.export_log && width>=32) {
                 physical=true;
                 step=width;
                 scatter_halo=halo;
@@ -452,7 +453,7 @@ impl Cache {
             (None, Some(owner)) => owner.export_session(),
             _ => pipe.export_session(),
         };
-        let mut pass=Pass{pipe,session:&session,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
+        let mut pass=Pass{export_log:self.export_log,pipe,session:&session,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
             v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None,
             #[cfg(not(feature = "resource-audit"))]
@@ -558,6 +559,7 @@ pub(crate) fn film_log(pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScattere
 }
 
 struct Pass<'a> {
+    export_log:bool,
     pipe:&'a Pipeline,
     session:&'a spektrafilm_core::pipeline::ExportSession<'a>,
     gpu:&'a WgpuBackend,
@@ -1183,14 +1185,32 @@ impl Pass<'_> {
             raw_planes,
             scale,
             normalize,
+            linear_output: self.export_log,
         };
         let result = self.gpu.preview_physical_block(&packed_inputs, &gpu_terms, block, self.check);
         self.packed_scratch = packed_inputs;
         match result {
+            Some(log) if self.export_log => self.finish_export_log(log).map(Some),
             Some(log) => Some(Some(log)),
             None if !(self.check)() || !self.gpu.is_healthy() => None,
             None => Some(None),
         }
+    }
+
+    // Full-resolution physical exports pack the blend using a fixed f32
+    // polynomial. GPU log() has different rounding, amplified by grain.
+    // Reuse the mapped result in place on both physical preview routes.
+    fn finish_export_log(&mut self, mut data: Vec<f32>) -> Option<Vec<f32>> {
+        use rayon::prelude::*;
+        if !(self.check)() { return None; }
+        let valid = data.par_chunks_mut(32 * 1024).all(|chunk| {
+            if !spektrafilm_gpu::finite_f32(chunk) { return false; }
+            for v in chunk {
+                *v = crate::gpu_spatial::bands::fast_log10_f32(v.max(1e-10));
+            }
+            true
+        });
+        (valid && (self.check)()).then_some(data)
     }
 
     fn finish_raw(&mut self,cell:Area,source:Area,raw:&[f32])->Option<Vec<f32>> {
@@ -1223,6 +1243,7 @@ impl Pass<'_> {
                 }
             }
         }
+        if self.export_log { return self.finish_export_log(sums); }
         if self.transport {
             let mut data=zeros(sums.len())?;
             let mut tile=PreviewOutput::for_region(&sums,self.full,cell.rect(),cell.rect(),&mut data)?;

@@ -24,6 +24,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if idx >= params.n_pixels {
         return;
     }
+    if idx >= arrayLength(&rgb) / 3u { return; }
     let base = idx * 3u;
     if params.output_cctf_encoding != 0u {
         rgb[base] = srgb_encode(rgb[base]);

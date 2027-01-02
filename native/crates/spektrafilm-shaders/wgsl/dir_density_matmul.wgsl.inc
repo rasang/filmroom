@@ -18,11 +18,16 @@ struct DirMatmulUniform {
 fn density_dir_matmul(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= dir_params.n_pixels { return; }
+    if idx >= min(arrayLength(&log_raw), arrayLength(&output)) / 3u { return; }
     let base = idx * 3u;
+    density_dir_correction(base, vec3<f32>(log_raw[base], log_raw[base+1u], log_raw[base+2u]));
+}
+
+fn density_dir_correction(base: u32, exposure: vec3<f32>) {
     var silver = vec3<f32>(
-        interp_channel(log_raw[base], params.gamma_inv.x, 0u),
-        interp_channel(log_raw[base + 1u], params.gamma_inv.y, 1u),
-        interp_channel(log_raw[base + 2u], params.gamma_inv.z, 2u),
+        interp_channel(exposure.x, params.gamma_inv.x, 0u),
+        interp_channel(exposure.y, params.gamma_inv.y, 1u),
+        interp_channel(exposure.z, params.gamma_inv.z, 2u),
     );
     if dir_params.positive != 0u {
         silver = dir_params.density_max.xyz - silver;

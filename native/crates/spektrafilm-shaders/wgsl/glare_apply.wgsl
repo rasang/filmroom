@@ -20,6 +20,7 @@ struct Params {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= params.n_pixels { return; }
+    if idx >= arrayLength(&image) / 3u || idx >= arrayLength(&glare_amount) { return; }
     let base = idx * 3u;
     let g = glare_amount[idx];
     image[base] = image[base] + g * params.offset.x;

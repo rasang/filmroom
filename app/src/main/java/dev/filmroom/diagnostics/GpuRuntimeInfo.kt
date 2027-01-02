@@ -32,6 +32,30 @@ class GpuBindGroups private constructor(val requests:Long,val uncacheable:Long,v
     }
 }
 
+/** Positional native contract. A short, extended or partly malformed array
+ * cannot be interpreted as evidence of a join, upload reuse or stall. */
+class GpuExportCounters private constructor(private val counts:LongArray) {
+    internal fun fields()=names.indices.associate { names[it] to counts[it] }
+    companion object {
+        private val names=listOf("gpuPrepassSubmits","gpuPrefixSubmits","gpuSuffixSubmits",
+            "gpuCameraJoined","gpuCameraBudgetRejected","gpuCameraOtherRejected",
+            "gpuUploadAllocated","gpuUploadReused","gpuDeferredTiles","gpuQueueStalls")
+        private inline fun checked(read:(Int)->Long?):GpuExportCounters? {
+            val counts=LongArray(names.size)
+            for(index in names.indices) {
+                counts[index]=read(index)?.takeIf{it in 0..1_800_000_000L} ?: return null
+            }
+            return GpuExportCounters(counts)
+        }
+        internal fun read(gpu:JSONObject):GpuExportCounters? {
+            val array=gpu.optJSONArray("exportCounters") ?: return null
+            if(array.length()!=names.size)return null
+            return checked { index->when(val n=array.opt(index)){is Int->n.toLong();is Long->n;else->null} }
+        }
+        internal fun parse(fields:Map<String,String>)=checked { fields[names[it]]?.toLongOrNull() }
+    }
+}
+
 /** Canonical diagnostics values only: never serialize native driver names or error text. */
 enum class GpuBackend(val id:String) { CPU("cpu"), VULKAN_ADRENO_PARTIAL("vulkan-adreno-partial"), WGPU_CHAIN("wgpu") }
 enum class GpuStage(val id:String) { DENSITY_CURVE_INTERP("density_curve_interp"), FULL_RESIDENT_CHAIN("full-resident-chain"), BANDED_CHAIN("banded-chain"), TILED_CHAIN("tiled-chain"), REFINED_LINEAR_CACHE("refined-linear-cache") }
@@ -188,6 +212,7 @@ object GpuRuntimeInfo {
             preparedCacheLiveBytes=bytes("liveBytes"),
             preparedCacheRetainedBytes=bytes("retainedBytes"),
             preparedCalibrationRetainedBytes=bytes("calibrationRetainedBytes"),
+            spectralPrewarm=if(prepared!=null)dev.filmroom.engine.IdlePrewarmMetrics.snapshot() else null,
             prewarmAttempts=dev.filmroom.engine.IdlePrewarmMetrics.attempts.get(),
             prewarmSkipped=dev.filmroom.engine.IdlePrewarmMetrics.skipped.get(),
             prewarmNativeAttempts=cache?.let{strictCount(it,"prewarmAttempts")},
@@ -233,6 +258,7 @@ object GpuRuntimeInfo {
         return prewarmInfo(result,SafeInfo(durationMs=duration(result),meteredEv=meteredEv,gpuRequested=requested,gpuActive=active,
             gpuBackend=backend,gpuStage=stage,gpuAdapterModel=adapter,gpuBatches=batches,
             gpuBindGroups=GpuBindGroups.read(gpu),
+            gpuExportCounters=GpuExportCounters.read(gpu),
             previewRefined=RefinedPreviewDiagnostics.fromNative(refined),
             previewScienceCacheBytes=refined?.let{result.optJSONObject("previewCache")}?.let{retainedPreviewBytes(result,it)},
             gpuHalo=refined?.let{strictCount(it,"halo")}?.takeIf{it<=40000},

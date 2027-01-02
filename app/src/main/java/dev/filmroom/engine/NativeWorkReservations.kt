@@ -8,6 +8,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Identity exists only during the selected import/restore. Neither a different
+ * decode, a film-card press nor a preview inherits this overlap permission. */
+internal class ImportPrewarmWindow : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<ImportPrewarmWindow>
+}
+
 /** Admission estimates, not allocator caps or a guarantee against Android killing the process. */
 data class NativeMemorySnapshot(val availableBytes:Long,val thresholdBytes:Long,val lowMemory:Boolean,
     val totalBytes:Long=0L,val lowRamDevice:Boolean=false)
@@ -30,7 +36,9 @@ object NativeWorkReservations {
     fun detailRetryIdle():Boolean=limiter.activeCount()==0
     fun preemptIdle()=limiter.preemptIdle()
     internal suspend fun awaitIdle(timeoutMs:Long)=limiter.awaitIdle(timeoutMs)
+    internal suspend fun awaitIdle()=limiter.awaitIdle()
     internal fun originalPatchBudget(memory:NativeMemorySnapshot)=limiter.originalPatchBudget(memory)
+    internal fun canKeepInputsForDetail(memory:NativeMemorySnapshot)=limiter.canKeepInputsForDetail(memory)
     internal fun stagedZoomBudgetMiB(memory:NativeMemorySnapshot,requested:Int)=limiter.stagedZoomBudgetMiB(memory,requested)
     internal fun originalPatchBudgetForOpen(memory:NativeMemorySnapshot,owner:OriginalReuseOwner)=
         limiter.originalPatchBudgetForOpen(memory,owner)
@@ -78,6 +86,9 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     private val lock=Any()
     private var foregroundWaiters=0
     private var idlePreempt:(()->Unit)?=null
+    private var idleWindow:ImportPrewarmWindow?=null
+    private var idleSpare=0L
+    private var decoding:ImportPrewarmWindow?=null
     private var count=0
     private var reserved=0L
     private enum class EvictionOrder { DECODED_INPUT, ORIGINAL_CACHE, OTHER }
@@ -92,6 +103,9 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
         return (memory.availableBytes-memory.thresholdBytes-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
     }
     /** Sizing hint only. retainWithHeadroom and tryRunIdle recheck live charges. */
+    internal fun canKeepInputsForDetail(memory:NativeMemorySnapshot)=synchronized(lock) {
+        idle() && OriginalPatchBudget.canKeepInputs(memory,capacity(memory),reserved)
+    }
     internal fun originalPatchBudget(memory:NativeMemorySnapshot)=synchronized(lock) {
         OriginalPatchBudget.sample(memory,capacity(memory),reserved)
     }
@@ -123,14 +137,22 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     internal fun activeCount():Int=synchronized(lock){count}
     private fun idle()=count==0 && foregroundWaiters==0 && idlePreempt==null && evicting.isEmpty() && idleAllowed()
     internal suspend fun awaitIdle(timeoutMs:Long):Boolean=withTimeoutOrNull(timeoutMs) {
-        // Register before observing the ledger so a concurrent release cannot be lost.
-        var ticket=idleChanges.ticket()
-        while(!synchronized(lock){idle()}) {
-            ticket.awaitChange()
-            ticket=idleChanges.ticket()
-        }
+        awaitIdle()
         true
     } ?: false
+
+    /** Cancellable, lease-free wait. True means a real busy period ended.
+     * A wake is only a hint, not permission to skip the final admission. */
+    internal suspend fun awaitIdle():Boolean {
+        var waited=false
+        while(true) {
+            // Register before observing the ledger to avoid losing a release.
+            val ticket=idleChanges.ticket()
+            if(synchronized(lock){idle()})return waited
+            waited=true
+            ticket.awaitChange()
+        }
+    }
     internal fun reservedBytes():Long=synchronized(lock){reserved}
     /** Publish after changing the ledger. A waiter never holds a slot or wakes
      * from polling activeCount, which ignores passive reservations and waiters. */
@@ -158,6 +180,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     fun preemptIdle(){val callback=synchronized(lock){idlePreempt};runCatching{callback?.invoke()}}
     suspend fun <T:Any> tryRunIdle(estimate:Long,memory:NativeMemorySnapshot,onPreempt:()->Unit,
         minimumSpareBytes:Long=0L,busyAsFailure:Boolean=false,work:suspend ()->T):T? {
+        val window=currentCoroutineContext()[ImportPrewarmWindow]
         val lease=synchronized(lock) {
             require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
             require(minimumSpareBytes>=0L)
@@ -166,7 +189,11 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             val charge=Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES)
             val capacity=capacity(memory)
             if(memory.lowMemory || charge>capacity || minimumSpareBytes>capacity-charge)return null
-            if(!idle()) {
+            // A long RAW decode is the very window in which this front is
+            // useful. Charge both slots and budgets, preserving QUICK headroom.
+            val paired=window!=null && window===decoding && count==1 && foregroundWaiters==0 &&
+                idlePreempt==null && evicting.isEmpty() && idleAllowed()
+            if(!paired && !idle()) {
                 if(busyAsFailure)throw DetailUnavailable("WORKER_BUSY")
                 return null
             }
@@ -175,11 +202,28 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             // bytes while a cancelled, synchronous GPU call is still draining.
             if(minimumSpareBytes>capacity-charge-reserved)return null
             count++;reserved+=charge;idlePreempt=onPreempt
-            Lease {release {idlePreempt=null;count--;reserved-=charge;check(count>=0&&reserved>=0)}}
+            idleWindow=window
+            idleSpare=minimumSpareBytes
+            Lease {release {
+                idlePreempt=null;idleWindow=null;idleSpare=0
+                count--;reserved-=charge;check(count>=0&&reserved>=0)
+            }}
         }
         try {currentCoroutineContext().ensureActive();return work()} finally {lease.close()}
     }
-    private fun foregroundWaiting(){synchronized(lock){foregroundWaiters++};preemptIdle()}
+    private fun foregroundWaiting(window:ImportPrewarmWindow?=null,estimate:Long=0,memory:NativeMemorySnapshot?=null) {
+        val preempt=synchronized(lock) {
+            // The inverse ordering: the prewarm was admitted during source
+            // copy, before its decode. Any unrelated waiter still preempts.
+            val paired=window!=null && idleWindow===window && count==1 && foregroundWaiters==0 &&
+                memory!=null && !memory.lowMemory && evicting.isEmpty() && idleAllowed() &&
+                estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES &&
+                capacity(memory)-reserved-idleSpare>=estimate+NativeWorkReservations.SAFETY_BYTES
+            foregroundWaiters++
+            idlePreempt.takeUnless{paired}
+        }
+        runCatching{preempt?.invoke()}
+    }
     private fun foregroundReady(){release {foregroundWaiters--;check(foregroundWaiters>=0)}}
     fun retain(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?=null):AutoCloseable {
         return retainWithHeadroom(estimate,memory,0L,onPressure)
@@ -287,7 +331,8 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             }
         }
     }
-    private fun acquire(estimate:Long,memory:NativeMemorySnapshot,optional:Boolean=false):Attempt=synchronized(lock) {
+    private fun acquire(estimate:Long,memory:NativeMemorySnapshot,optional:Boolean=false,
+                        window:ImportPrewarmWindow?=null):Attempt=synchronized(lock) {
         require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
         if (optional && (foregroundWaiters != 0 || idlePreempt != null || evicting.isNotEmpty())) return@synchronized Attempt.Reject
         val charge=Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES)
@@ -316,8 +361,13 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             return@synchronized if(count>0 || evicting.isNotEmpty())Attempt.Wait else Attempt.Reject
         }
         dev.filmroom.diagnostics.ImportObservation.current()?.admission(estimate,memory,capacity,reserved,count,false)
+        val ownsWindow=window!=null && decoding==null
+        if(ownsWindow)decoding=window
         count++;reserved+=charge
-        Attempt.Ready(Lease {release {count--;reserved-=charge;check(count>=0&&reserved>=0)}})
+        Attempt.Ready(Lease {release {
+            if(ownsWindow)decoding=null
+            count--;reserved-=charge;check(count>=0&&reserved>=0)
+        }})
     }
     /** Intake holds the storage lock. Never queue or evict a cache for a history thumbnail. */
     fun <T : Any> tryRunOptional(estimate: Long, memory: NativeMemorySnapshot, work: () -> T): T? {
@@ -326,12 +376,16 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     }
     suspend fun <T> run(estimate:Long,memory:()->NativeMemorySnapshot,work:suspend ()->T):T=withContext(Dispatchers.IO) {
         var lease:Lease?=null
-        foregroundWaiting()
+        val window=currentCoroutineContext()[ImportPrewarmWindow]
+        var initial=window?.let{memory()}
+        foregroundWaiting(window,estimate,initial)
         try { while(lease==null) {
             currentCoroutineContext().ensureActive()
             // Subscribe before testing admission. A wake is only a hint.
             val ticket=capacityChanges.ticket()
-            when(val result=acquire(estimate,memory())) {
+            val sample=initial ?: memory()
+            initial=null
+            when(val result=acquire(estimate,sample,window=window)) {
                 is Attempt.Ready->lease=result.lease
                 Attempt.Wait->ticket.await(100L)
                 Attempt.Reject->throw NativeWorkUnavailable()

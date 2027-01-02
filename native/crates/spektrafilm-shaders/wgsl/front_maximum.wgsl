@@ -18,6 +18,9 @@ struct Params {
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if params.in_h == 0u || params.out_h == 0u { return; }
+    if params.in_w > (arrayLength(&input) / 3u) / params.in_h { return; }
+    if params.out_w > (arrayLength(&output) / 3u) / params.out_h { return; }
     let sx = gid.x;
     let sy = gid.y;
     if sx >= params.out_w || sy >= params.out_h {

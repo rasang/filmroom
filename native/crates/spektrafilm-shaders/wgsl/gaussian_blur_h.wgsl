@@ -20,6 +20,9 @@ struct Params {
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if params.width == 0u || params.height == 0u || params.radius > 0x1fffffffu { return; }
+    if params.width > (min(arrayLength(&input), arrayLength(&output)) / 3u) / params.height { return; }
+    if 2u * params.radius + 1u > arrayLength(&kernel_buf) { return; }
     let x = gid.x + (params.origin_xy & 65535u);
     let first_y = params.origin_xy >> 16u;
     let y = gid.y + (first_y - min(first_y, params.radius));

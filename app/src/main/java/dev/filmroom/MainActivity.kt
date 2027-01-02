@@ -569,7 +569,7 @@ class MainActivity:ComponentActivity() {
                 zoomEngine.renderZoom(baseBitmap,photo,parameters,edge,automatic)
             override fun cancel()=zoomEngine.cancel()
             override fun trimCaches()=zoomEngine.trimRefinedStagesForExport()
-            override suspend fun retireForOriginalDetail()=zoomEngine.retireRefinedCaches()
+            override suspend fun retireForOriginalDetail()=zoomEngine.retireRefinedCaches(forOriginal=true)
             override suspend fun awaitDetailRetirement()=photo.awaitDetailRetirement()
             override fun close()=zoomEngine.close()
         },lifecycleScope,changed={

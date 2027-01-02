@@ -387,6 +387,13 @@ fn pix_finite(p: rawler::pixarray::Color2D<f32, 3>) -> Result<rawler::pixarray::
     }
     Ok(p)
 }
+#[cfg(target_endian = "little")]
+fn packed_rgb(pixels: &[[f32; 3]]) -> &[u8] {
+    // SAFETY: [f32; 3] has no padding and all elements are initialized.
+    // The immutable little-endian byte view cannot outlive the pixel slice.
+    unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), std::mem::size_of_val(pixels)) }
+}
+
 fn write_at_all(f: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         let n = f.write_at(buf, offset)?;
@@ -439,11 +446,7 @@ pub(crate) fn emit(
             let start = (y - tile_y) * d.active.w + (crop.x - d.active.x);
             let count = (last - y).min(batch) * crop.w;
             let pixels = &p.data[start..start + count];
-            // SAFETY: [f32; 3] has no padding and all elements are
-            // initialized. The immutable byte view cannot outlive pixels.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels))
-            };
+            let bytes = packed_rgb(pixels);
             let (_, oy) = mapped(0, y - crop.y, crop.w, crop.h, d.orientation);
             write_at_all(out, bytes, (oy * ow * 12) as u64).map_err(|e| io_error(e, "spool"))?;
         }
@@ -764,6 +767,18 @@ pub(crate) fn emit_region(
     }
     let (ow, _) = d.oriented_dim();
     let get = |x: usize, y: usize| p.data[(y - tile.y) * tile.w + x - tile.x];
+    #[cfg(target_endian = "little")]
+    if matches!(d.orientation, 1 | 4) {
+        for y in first..last {
+            if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "spool")); }
+            let begin = (y-tile.y)*tile.w + left-tile.x;
+            let data = &p.data[begin..begin+right-left];
+            let (ox, oy) = mapped(left-crop.x, y-crop.y, crop.w, crop.h, d.orientation);
+            write_at_all(out, packed_rgb(data), ((oy * ow + ox) * 12) as u64)
+                .map_err(|e| io_error(e, "spool"))?;
+        }
+        return Ok(());
+    }
     if d.orientation <= 4 {
         let reverse = matches!(d.orientation, 2 | 3);
         let mut row = Vec::with_capacity((right - left) * 12);

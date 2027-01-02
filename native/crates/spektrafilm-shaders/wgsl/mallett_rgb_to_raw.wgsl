@@ -24,6 +24,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if pixel_idx >= params.width * params.height {
         return;
     }
+    if pixel_idx >= min(arrayLength(&rgb_in), arrayLength(&raw_out)) / 3u { return; }
     let base = pixel_idx * 3u;
     let rgb = vec3<f32>(rgb_in[base], rgb_in[base + 1u], rgb_in[base + 2u]);
     let raw = params.m * rgb;

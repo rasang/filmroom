@@ -6,13 +6,18 @@ import android.graphics.Bitmap
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.net.Uri
+import dev.filmroom.FilmroomApplication
+import dev.filmroom.R
 import dev.filmroom.export.ExportJob
 import dev.filmroom.export.RawSourcePreviewStore
+import dev.filmroom.i18n.UiMessage
+import dev.filmroom.io.PhotoException
 import dev.filmroom.io.PhotoRepository
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.io.LoadedPhoto
 import dev.filmroom.io.formats.PhotoFormat
 import dev.filmroom.io.formats.PhotoHeaders
+import dev.filmroom.lifecycle.StartupRecoveryGate
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,6 +39,7 @@ internal class EffectImageDecoder(
     private val containerCheck: (suspend (String) -> Boolean)? = null,
     private val sourceRecord: ExportJob? = null,
     private val preferNativeRaw: Boolean = false,
+    private val recoveryGate: StartupRecoveryGate? = (context.applicationContext as? FilmroomApplication)?.recoveryGate,
     private val sourcePreviewRead: ((ExportJob, Int, (Int, Int) -> Unit) -> Bitmap?)? = null,
 ) : AutoCloseable {
     private val app = context.applicationContext
@@ -130,6 +136,13 @@ internal class EffectImageDecoder(
         return withExportCancellation { EffectExportLog.trace(EffectExportScope.INPUT_DECODE,correlationId) { log ->
                 log.phase(EffectExportStep.DECODE_SOURCE)
                 log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.RAW_FALLBACK))
+                // Android may restore an effect page before the editor. Wait for the
+                // source-file cleanup before creating a spool, without holding the import lock.
+                val recovery = recoveryGate?.awaitAttempt()
+                if (recovery is StartupRecoveryGate.State.Failed) {
+                    throw PhotoException(PhotoException.Reason.STORAGE,
+                        UiMessage.of(R.string.text_5ec95121dc94, recovery.report.failed))
+                }
                 nativeImportLock.withLock {
                 currentCoroutineContext().ensureActive()
                 val nativeEdge=maxEdge.coerceAtMost(dev.filmroom.io.PhotoLimits.MAX_DECODE_EDGE)

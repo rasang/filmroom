@@ -529,7 +529,7 @@ pub fn invalidate_prewarm(id:i64, token:u64) {
         engine.prepared_spectral_cache.cancel_pending();
     }
 }
-/// Caller owns the existing passive 8 MiB and an active 64 MiB + safety lease.
+/// Caller owns the PREPARED_ASSET_BUDGET_BYTES reservation and the active 64 MiB + safety lease.
 /// No Kotlin callback/retirement occurs with render_lock held. No image, GPU,
 /// complete Pipeline, calibrated AE, or source/pixel identity is synthesized.
 pub fn prewarm_front(engine:&Engine,token:u64,params:&MobileParams)->Result<String> {
@@ -699,7 +699,7 @@ pub(crate) fn encoded_reuse_probe(use_gpu:bool)->Option<serde_json::Value> {
 /// A submitted command alone is not success: only validated completed output is active.
 #[cfg(feature = "adreno-gpu")]
 pub(crate) fn resident_diagnostics(gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,batches:u64,stage:&'static str)->crate::adreno::GpuDiagnostics {
-    crate::adreno::GpuDiagnostics {requested:true,active:batches>0,available:gpu.is_healthy(),adapter:gpu.adapter_name().to_owned(),backend:"wgpu",accelerated_stage:stage,gpu_batches:batches,bind_groups:None,cpu_fallbacks:0,reason:if stage=="tiled-chain"{"approximate_tiled_chain"}else if stage=="banded-chain"{"approximate_banded_chain"}else{"approximate_resident_chain"}.into(),startup_self_test_passed:false,numeric_guard_passed:true}
+    crate::adreno::GpuDiagnostics {requested:true,active:batches>0,available:gpu.is_healthy(),adapter:gpu.adapter_name().to_owned(),backend:"wgpu",accelerated_stage:stage,gpu_batches:batches,bind_groups:None,export_counters:None,cpu_fallbacks:0,reason:if stage=="tiled-chain"{"approximate_tiled_chain"}else if stage=="banded-chain"{"approximate_banded_chain"}else{"approximate_resident_chain"}.into(),startup_self_test_passed:false,numeric_guard_passed:true}
 }
 // The installer writes an immutable marker and replaces it by rename. The
 // marker identity is only a read-through key for this engine, never the

@@ -9,6 +9,10 @@ import dev.filmroom.diagnostics.DetailTimingSnapshot
 import dev.filmroom.diagnostics.DetailTimingTerminal
 import dev.filmroom.diagnostics.DetailDiagnostics
 import dev.filmroom.diagnostics.DetailDiagnosticFailure
+import dev.filmroom.diagnostics.DetailRetirementReason
+import dev.filmroom.diagnostics.DetailNativeMetric
+import dev.filmroom.engine.NativeWorkReservations
+import dev.filmroom.engine.ExportWorkAdmissions
 import dev.filmroom.engine.EngineException
 import dev.filmroom.engine.EngineFailure
 import dev.filmroom.engine.NativeMemoryPolicy
@@ -103,7 +107,7 @@ class ZoomFrameController(
     private val directViewport:(PhotoSource,EditorState,Bitmap)->Boolean={_,_,_->false},
     // Only a sustained inward gesture on a matching linear preview can opt in.
     private val warmViewport:(PhotoSource,EditorState,Bitmap)->Boolean={_,_,_->false},
-    private val recordFrame:(DetailTimingSnapshot)->Unit=DetailDiagnostics::record,
+    private val recordFrame:((DetailTimingSnapshot)->Unit)?=null,
 ) : AutoCloseable {
     private class Key(val photo:PhotoSource,val parameters:EditorState) {
         val revision:String=photo.previewSourceRevision()
@@ -118,6 +122,8 @@ class ZoomFrameController(
     private var parameterEditing=false
     private var fitEnabled=false
     private var busyRetries=0
+    private var busyAttempts=0
+    private var activeTiming:DetailTiming?=null
     private var zoom=1.0
     private var moving=false
     private var closed=false
@@ -222,7 +228,13 @@ class ZoomFrameController(
         }
         val nextAllowed=eligible && !compareOriginal && !exporting && ZoomFramePolicy.usesWholeFrame(parameters,photo) && baseBitmap?.isRecycled==false
         if(!same || (allowed && !nextAllowed)) {
-            invalidate(clear=true)
+            invalidate(clear=true,reason=when {
+                newSource -> DetailRetirementReason.SOURCE_CHANGED
+                !same -> DetailRetirementReason.SCIENCE_CHANGED
+                exporting -> DetailRetirementReason.EXPORT
+                compareOriginal -> DetailRetirementReason.COMPARING
+                else -> DetailRetirementReason.ELIGIBILITY_CHANGED
+            })
         } else if(base!==baseBitmap) {
             // A replacement base may be a second delivery of the same render.
             // A full zoom frame is sampled from the original, never from the base.
@@ -284,7 +296,7 @@ class ZoomFrameController(
         quietSince=SystemClock.uptimeMillis()
         if(value) {
             preparation?.cancel()
-            if(attemptEdge!=null)invalidate(clear=false,resetFailure=false)
+            if(attemptEdge!=null)invalidate(clear=false,resetFailure=false,reason=DetailRetirementReason.INTERACTION)
         }
         demand()
         changed()
@@ -293,7 +305,7 @@ class ZoomFrameController(
         if(closed || front==value)return
         front=value
         if(value)pressureBlocked=false
-        if(!value){invalidate(clear=true);trimCaches()}
+        if(!value){invalidate(clear=true,reason=DetailRetirementReason.BACKGROUND);trimCaches()}
         demand()
     }
     /** The picker folds over the current frame. Keep its evictable lease, but
@@ -302,7 +314,7 @@ class ZoomFrameController(
         if(closed || coveredByPicker==value)return
         coveredByPicker=value
         if(value)preparation?.cancel()
-        if(value && job?.isActive==true)invalidate(clear=false,resetFailure=false)
+        if(value && job?.isActive==true)invalidate(clear=false,resetFailure=false,reason=DetailRetirementReason.PICKER)
         demand()
         changed()
     }
@@ -311,7 +323,7 @@ class ZoomFrameController(
     fun releaseForPressure() {
         if(closed)return
         pressureBlocked=true
-        invalidate(clear=true)
+        invalidate(clear=true,reason=DetailRetirementReason.RESOURCE_PRESSURE)
         trimCaches()
     }
     internal val testRendering:Boolean get()=dev.filmroom.PreviewExperiment.running && started &&
@@ -360,6 +372,11 @@ class ZoomFrameController(
         // An undrawn frame can stay resident while the picker or an edit
         // hides it. A later cache hit cannot represent its original wait.
         if(awaitingDraw!=null && (interactionPaused || bitmap==null)) {
+            awaitingDraw?.retiring(when {
+                coveredByPicker -> DetailRetirementReason.PICKER
+                parameterEditing -> DetailRetirementReason.INTERACTION
+                else -> DetailRetirementReason.ZOOM_OUT
+            })
             awaitingDraw?.finish(DetailTimingTerminal.STALE)
             awaitingDraw=null
         }
@@ -463,23 +480,26 @@ class ZoomFrameController(
                 !provider.zoomSourceReady(source.photo,source.revision)))) {
             cachesInUse=true
             sourceAttempts++
-            preparation=scope.launch {
-                try {
-                    provider.awaitDetailRetirement()
-                    ensureActive()
-                    provider.prepareSource(source.photo,source.revision)
-                }
-                catch(cancelled:CancellationException){throw cancelled}
-                catch(_:Exception){} // Optional miss. The settled render owns error handling.
-                catch(_:LinkageError){}
-                catch(_:OutOfMemoryError){}
-            }
+            prepareLinearInput(source)
         }
         if(moving){if(attemptEdge!=null && !started)invalidate(clear=false,resetFailure=false);return}
         if(job?.isActive==true)return
         val edge=ZoomFramePolicy.next(target,readyTier,maxOf(input!!.width,input.height)) ?: return
         if(failedEdge==edge)return
         schedule(source!!,input,edge)
+    }
+    private fun prepareLinearInput(source:Key) {
+        preparation=scope.launch {
+            try {
+                provider.awaitDetailRetirement()
+                ensureActive()
+                provider.prepareSource(source.photo,source.revision)
+            }
+            catch(cancelled:CancellationException){throw cancelled}
+            catch(_:Exception){} // Optional miss. The settled render owns error handling.
+            catch(_:LinkageError){}
+            catch(_:OutOfMemoryError){}
+        }
     }
     private fun yieldToViewport() {
         // Charge only a real, interrupted render against the current 2048
@@ -519,7 +539,7 @@ class ZoomFrameController(
         val previous=job
         firstFallbackAvailable=false
         attemptEdge=edge
-        val idle=fitView || busyRetries!=0
+        val idle=fitView && busyRetries==0
         // Once pinches have already discarded an entire refinement's worth
         // of GPU time, require the ordinary idle interval for another 3072.
         // Never delay original demand or treat an interruption as a failure.
@@ -537,9 +557,43 @@ class ZoomFrameController(
                 // Charge one quiet interval to the gesture, including time spent
                 // draining the previous request and producing the first tier.
                 // Always yield a frame for the intermediate bitmap.
-                delay(if(idle)idleUpgradeMillis else
-                    (settle-(SystemClock.uptimeMillis()-quietSince)).coerceAtLeast(16L))
+                val quiet=when {
+                    busyRetries!=0 -> (24L shl (busyRetries-1).coerceAtMost(2))
+                    idle -> idleUpgradeMillis
+                    else -> (settle-(SystemClock.uptimeMillis()-quietSince)).coerceAtLeast(16L)
+                }
+                // Spend only the last part of a stable fit interval preparing
+                // 2K linear input. No platform decode, evictions or GPU work.
+                val readLead=if(idle && quiet>=500L && edge==ZoomFramePolicy.FIRST_EDGE &&
+                    request.photo.linearFile!=null && !request.parameters.preImagingBorder &&
+                    sourceAttempts==0 && preparation?.isCompleted!=false)192L else 0L
+                delay(quiet-readLead)
+                if(readLead>0) {
+                    if(token==generation && !moving && !interactionPaused && fitView &&
+                        !provider.zoomSourceReady(request.photo,request.revision)) {
+                        sourceAttempts++
+                        cachesInUse=true
+                        prepareLinearInput(request)
+                    }
+                    delay(readLead)
+                }
                 provider.awaitDetailRetirement()
+                ensureActive()
+                val observation=DetailTiming(DetailAttemptKind.WHOLE_FRAME,record=recordFrame ?: DetailDiagnostics.forRecipe(request.parameters))
+                timing=observation
+                activeTiming=observation
+                observation.increment(DetailNativeMetric.REQUEST_EDGE,edge)
+                observation.increment(DetailNativeMetric.BUSY_RETRIES,busyAttempts)
+                // Never hold the render mutex, a source lease or a timeout
+                // while waiting for QUICK, REFINED or a queue publication.
+                if(ExportWorkAdmissions.prewarmBlocked)observation.awaitExportForDetail()
+                val blockedAt=SystemClock.elapsedRealtime()
+                try {
+                    if(NativeWorkReservations.awaitIdle())busyRetries=0
+                } finally {
+                    observation.increment(DetailNativeMetric.WORKER_BUSY_MS,
+                        (SystemClock.elapsedRealtime()-blockedAt).coerceIn(0L,604_800_000L).toInt())
+                }
                 ensureActive()
                 if(token!=generation || !request.same(key) || desired==null || moving ||
                     parameterEditing || coveredByPicker || gpuUncertain)return@launch
@@ -552,6 +606,7 @@ class ZoomFrameController(
                 watchdog=scope.launch {
                     delay(refinementTimeoutMillis)
                     if(token==generation && started) {
+                        observation.retiring(DetailRetirementReason.TIMEOUT)
                         failedEdge=edge;started=false
                         preparation?.cancel()
                         provider.cancel()
@@ -560,8 +615,6 @@ class ZoomFrameController(
                     }
                 }
                 inFlight++;enteredProvider=true;cachesInUse=true
-                val observation=DetailTiming(DetailAttemptKind.WHOLE_FRAME,record=recordFrame)
-                timing=observation
                 val result=provider.render(request.photo,request.parameters,input,edge,automatic=fitView)
                 produced=result
                 observation.mark(DetailTimingPoint.RETURNED)
@@ -580,16 +633,20 @@ class ZoomFrameController(
                 if(token!=generation)return@launch
                 clearReady()
                 ready=result;readyKey=request;readyEdge=maxOf(result.width,result.height);readyTier=edge;lease=tokenLease
-                produced=null;tokenLease=null;failedEdge=null;busyRetries=0
+                produced=null;tokenLease=null;failedEdge=null;busyRetries=0;busyAttempts=0
                 observation.frameSize(result.width,result.height)
                 observation.mark(DetailTimingPoint.ADOPTED)
                 awaitingDraw=observation
                 timing=null
             } catch(_:ZoomWorkBusy) {
+                timing?.retiring(DetailRetirementReason.WORKER_BUSY)
                 timing?.finish(DetailTimingTerminal.CANCELLED,DetailDiagnosticFailure.WORKER_BUSY)
-                // A short prewarm or foreground operation may have won the
-                // lease. Retry twice after quiet intervals, never queue on it.
-                if(token==generation && ++busyRetries>2)failedEdge=edge
+                // The preflight can race a real foreground admission. Retry
+                // only twice without evidence that the ledger became idle.
+                if(token==generation) {
+                    busyAttempts++
+                    if(++busyRetries>2)failedEdge=edge
+                }
             } catch(t:CancellationException) {
                 timing?.failed(t)
                 // Only the watchdog latches this tier before cancellation.
@@ -616,6 +673,7 @@ class ZoomFrameController(
                 if(token==generation)failedEdge=edge
             } finally {
                 watchdog?.cancel()
+                if(token==generation)activeTiming=null
                 if(enteredProvider)inFlight--
                 timing?.finish(when {
                     token!=generation || !isActive -> DetailTimingTerminal.CANCELLED
@@ -652,14 +710,16 @@ class ZoomFrameController(
             } else if(token==generation)fallbackGeneration=token
         }
     }
-    private fun invalidate(clear:Boolean,resetFailure:Boolean=true) {
+    private fun invalidate(clear:Boolean,resetFailure:Boolean=true,
+                           reason:DetailRetirementReason=DetailRetirementReason.VIEWPORT_CHANGED) {
+        activeTiming?.retiring(reason);activeTiming=null
         cancelExpiry()
         generation++
         if(job?.isActive==true){if(started)provider.cancel();job?.cancel()}
         // Keep the old job reference: the next request must join its native drain.
-        started=false;attemptEdge=null;busyRetries=0
+        started=false;attemptEdge=null;busyRetries=0;busyAttempts=0
         if(resetFailure)failedEdge=null
-        if(clear){cancelWarmDeadline();direct=false;preparation?.cancel();clearReady()}
+        if(clear){cancelWarmDeadline();direct=false;preparation?.cancel();clearReady(reason)}
         changed()
     }
     private fun cancelExpiry(){expiry?.cancel();expiry=null}
@@ -670,8 +730,9 @@ class ZoomFrameController(
         cachesInUse=false
         provider.trimCaches()
     }
-    private fun clearReady() {
+    private fun clearReady(reason:DetailRetirementReason=DetailRetirementReason.REPLACED) {
         val old=ready;val oldLease=lease
+        awaitingDraw?.retiring(reason)
         awaitingDraw?.finish(DetailTimingTerminal.RETIRED)
         awaitingDraw=null
         interruptedMaximumMillis=0L
@@ -680,7 +741,7 @@ class ZoomFrameController(
     }
     override fun close() {
         if(closed)return
-        closed=true;invalidate(clear=true)
+        closed=true;invalidate(clear=true,reason=DetailRetirementReason.CLOSED)
         val retiring=job;job=null
         val reading=preparation;preparation=null
         // Lifecycle scope may already be cancelled. Wait for synchronous JNI to

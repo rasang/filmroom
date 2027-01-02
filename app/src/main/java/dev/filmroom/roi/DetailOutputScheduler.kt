@@ -1,5 +1,7 @@
 package dev.filmroom.roi
 
+import dev.filmroom.diagnostics.DetailRetirementReason
+
 /** A session chooses its budgeted output strategy once. Panning never upgrades or flips it. */
 internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,originalGrid:Boolean=false,
     grid:dev.filmroom.engine.OriginalRegionGrid?=null,onChanged:()->Unit):AutoCloseable {
@@ -27,12 +29,15 @@ internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,
         if(region!=null)region.update(key,rect) else cells!!.update(key,rect?.coveringCells(key) ?: emptyList())
     }
     fun yieldToInteraction(){region?.yieldToInteraction();cells?.setPaused(true)}
-    fun setPaused(value:Boolean){region?.setPaused(value);cells?.setPaused(value)}
+    fun setPaused(value:Boolean,reason:DetailRetirementReason=DetailRetirementReason.MOTION){
+        region?.setPaused(value,reason);cells?.setPaused(value)
+    }
     fun drawableTiles():List<TileResult> = region?.drawableTiles() ?: cells?.drawableTiles() ?: emptyList()
     fun onTileDrawn(tile:TileResult?=null){region?.onTileDrawn(tile)}
     fun onFrameDrawn(){region?.onFrameDrawn()}
     fun forEachDrawable(draw:(TileResult)->Unit){region?.forEachDrawable(draw);cells?.forEachDrawable(draw)}
-    override fun close(){region?.close();cells?.close();demand=null}
+    fun retire(reason:DetailRetirementReason){region?.retire(reason);cells?.close();demand=null}
+    override fun close()=retire(DetailRetirementReason.CLOSED)
 }
 internal fun PixelRect.coveringCells(key:RenderKey):List<TileId> {
     if(width<=0 || height<=0)return emptyList()

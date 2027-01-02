@@ -1,5 +1,7 @@
 package dev.filmroom.io
 
+import dev.filmroom.codec.NativeCodecBridge
+import dev.filmroom.codec.PngStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.ByteArrayOutputStream
@@ -54,7 +56,8 @@ object LinearRgb {
 /**
  * Standards-compliant non-interlaced RGB8 PNG: IHDR, sRGB or matching iCCP, one zlib stream split
  * over bounded IDAT chunks, IEND. Optional bounded EXIF is supplied by the export pipeline.
- * At most 1 MiB float rows plus matching RGB rows, 4KiB transfer scratch and a 64KiB IDAT.
+ * At most 1 MiB each of input and JNI exchange, two RGB blocks, a bounded
+ * zlib output buffer and one 64 KiB IDAT. The stream is never materialized.
  * Input is packed RGB float32 little-endian, already oriented, in the selected linear RGB primaries.
  */
 object LinearRgbPng {
@@ -110,6 +113,16 @@ object LinearRgbPng {
         // Large photographs are entropy-heavy. Preserve exact filter-0
         // scanlines while spending less time on the zlib match search.
         val large=width.toLong()*height>=1024*1024
+        if (large && width <= 16384 && NativeCodecBridge.available &&
+            streamNative(input, width, height, colorSpace, chunks, checkActive, onRowEncoded)) {
+            checkActive()
+            if (input.read() != -1) throw IOException("Native RGB file contains trailing bytes")
+            chunks.finish()
+            checkActive()
+            writeChunk(pixels, "IEND", ByteArray(0), 0)
+            target.flush()
+            return
+        }
         val deflater = Deflater(if(large)Deflater.BEST_SPEED else 6, false)
         try {
             val compressed = DeflaterOutputStream(chunks, deflater, 64 * 1024)
@@ -162,6 +175,46 @@ object LinearRgbPng {
         } finally {
             deflater.end()
         }
+    }
+
+    private fun streamNative(
+        input: InputStream, width: Int, height: Int, space: OutputColorSpace, chunks: IdatChunks,
+        checkActive: () -> Unit, onRowEncoded: (Int) -> Unit,
+    ): Boolean {
+        var started = false
+        var done = 0
+        val sink = object : PngStream {
+            override fun readRows(buffer: ByteArray, length: Int) {
+                started = true
+                checkActive()
+                readFully(input, buffer, length)
+            }
+
+            override fun compressedRows(buffer: ByteArray, length: Int, completed: Int) {
+                started = true
+                checkActive()
+                chunks.write(buffer, 0, length)
+                while (done < completed) {
+                    checkActive()
+                    onRowEncoded(++done)
+                }
+            }
+        }
+        val spool = input as? LinearSpoolInput
+        val encoded = try {
+            val fd = spool?.fdAtStart ?: -1
+            val ok = space.transfer.nativeStream(width, height, sink, fd)
+            if (ok && fd >= 0) checkNotNull(spool).consumed(width.toLong() * height * 12)
+            ok
+        } catch (e: UnsatisfiedLinkError) {
+            if (started) throw e
+            return false
+        }
+        if (!encoded && !started) return false
+        // Neither the source nor the destination needs to be seekable. Never
+        // retry a partially consumed stream after an error or cancellation.
+        if (!encoded || done != height) throw IOException("Unable to encode RGB scanlines")
+        return true
     }
 
     private val SIGNATURE=byteArrayOf(0x89.toByte(),0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a)

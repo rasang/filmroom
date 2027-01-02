@@ -185,6 +185,12 @@ fn srgb_encode_scalar(x_in: f32) -> f32 {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if i >= p.count { return; }
+    if i >= min(arrayLength(&source), arrayLength(&result)) / 3u { return; }
+    if p.p_n < 3u || p.p_n > 33u || p.s_n < 3u || p.s_n > 33u { return; }
+    if p.p_n * p.p_n * p.p_n > arrayLength(&print_nodes) { return; }
+    if p.s_n * p.s_n * p.s_n > arrayLength(&scan_nodes) { return; }
+    if p.p_wl > arrayLength(&print_bands) || p.s_wl > arrayLength(&scan_bands) { return; }
+    if p.k > arrayLength(&print_log_exp) || p.k > arrayLength(&print_curves) / 3u { return; }
     let j = i * 3u;
     let film_cmy = vec3<f32>(source[j], source[j + 1u], source[j + 2u]);
     let log_print = eval_print(film_cmy);

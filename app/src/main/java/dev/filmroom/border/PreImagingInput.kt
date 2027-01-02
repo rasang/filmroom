@@ -70,7 +70,7 @@ object PreImagingInput {
         checkActive();raster.validate(s)
         val effective=imprint?.frameRaster(s,raster) ?: raster
         val map=BorderSampling(s)
-        FinalImageRows.file(source,destination,s.sourceWidth,s.sourceHeight,s.outputWidth,s.outputHeight,map,checkActive,onProgress){y,a,b,fy,row->
+        FinalImageRows.file(source,destination,s.sourceWidth,s.sourceHeight,s.outputWidth,s.outputHeight,map,checkActive,onProgress,sampleNative=true){y,a,b,fy,row->
             inputRow(s,effective,imprint,map,y,a,b,fy,row)
         }
     }

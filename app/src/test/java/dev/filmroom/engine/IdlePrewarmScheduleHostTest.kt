@@ -19,6 +19,37 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35])
 class IdlePrewarmScheduleHostTest {
+    @Test fun importAndPrewarmReceiveOneIdentityAndMissReasonSurvivesLaterPublication()=runTest {
+        val app=ApplicationProvider.getApplicationContext<Application>()
+        val power=app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        shadowOf(power).setIsInteractive(true)
+        shadowOf(power).setIsPowerSaveMode(false)
+        var observed:ImportPrewarmWindow?=null
+        val scheduler=IdlePreviewPrewarmer(app,this,{_,_->
+            observed=currentCoroutineContext()[ImportPrewarmWindow]
+            "published"
+        },{},{true})
+        scheduler.setForeground(true)
+        scheduler.begin(EditorState())
+        scheduler.stop(dev.filmroom.diagnostics.SpectralPrewarmResult.THERMAL)
+        scheduler.begin(EditorState())
+        val selected=scheduler.selectedDecode { currentCoroutineContext()[ImportPrewarmWindow] }
+        advanceTimeBy(128);runCurrent()
+        assertNotNull(selected);assertSame(selected,observed)
+        val data=IdlePrewarmMetrics.snapshot()!!
+        assertEquals("PUBLISHED",data.fields()["prewarmLastResult"])
+        assertEquals("THERMAL",data.fields()["prewarmLastMiss"])
+        val info=dev.filmroom.diagnostics.SafeInfo(spectralPrewarm=data)
+        assertEquals(info.fields(),dev.filmroom.diagnostics.SafeInfo.parse(info.fields()).fields())
+        assertTrue(dev.filmroom.diagnostics.SafeInfo.parse(mapOf("prewarmLastResult" to "/private")).fields().isEmpty())
+        scheduler.end()
+        assertNull(scheduler.selectedDecode { currentCoroutineContext()[ImportPrewarmWindow] })
+        scheduler.candidate(EditorState())
+        advanceTimeBy(48);runCurrent()
+        assertNull(observed)
+        scheduler.close()
+    }
+
     @Test fun fastDecodeDoesNotStartOrDuplicateRefinement()=runTest {
         val app=ApplicationProvider.getApplicationContext<Application>();var started=0
         val scheduler=IdlePreviewPrewarmer(app,this,{_,_->started++;"published"},{},{true})

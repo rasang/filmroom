@@ -1086,6 +1086,14 @@ impl DownsampleAccumulator {
     /// Cores must partition the full image; cell boundaries need not align.
     pub fn add_tile(&mut self, tap: &ImageBuf, tap_x: usize, tap_y: usize,
         core: [usize; 4]) -> Option<()> {
+        self.add_tile_with_rounding(tap, tap_x, tap_y, core, false)
+    }
+
+    // The resident downsample_area shader rounds each addition to f32,
+    // including partial boxes at the image edges. Retain f64 for the
+    // ordinary banded prepass and use its existing allocation in both modes.
+    pub fn add_tile_with_rounding(&mut self, tap: &ImageBuf, tap_x: usize, tap_y: usize,
+        core: [usize; 4], resident: bool) -> Option<()> {
         let [x0, y0, x1, y1] = core;
         let tw = tap.width as usize;
         let th = tap.height as usize;
@@ -1097,7 +1105,14 @@ impl DownsampleAccumulator {
             for x in x0..x1 {
                 let src = ((y - tap_y) * tw + x - tap_x) * 3;
                 let dst = ((y / self.d) * self.small_w + x / self.d) * 3;
-                for c in 0..3 { self.sums[dst + c] += tap.data[src + c] as f64; }
+                for c in 0..3 {
+                    let sum = &mut self.sums[dst + c];
+                    if resident {
+                        *sum = (*sum as f32 + tap.data[src + c] as f32) as f64;
+                    } else {
+                        *sum += tap.data[src + c] as f64;
+                    }
+                }
             }
         }
         Some(())
@@ -1108,6 +1123,10 @@ impl DownsampleAccumulator {
     /// partial). Must only be called after every frame row was accumulated
     /// exactly once.
     pub fn finish(&self) -> ImageBuf {
+        self.finish_with_rounding(false)
+    }
+
+    pub fn finish_with_rounding(&self, resident: bool) -> ImageBuf {
         use rayon::prelude::*;
         let d = self.d;
         let sw = self.small_w;
@@ -1120,9 +1139,14 @@ impl DownsampleAccumulator {
                     let cols = ((sx + 1) * d).min(self.full_w) - sx * d;
                     let cnt = (rows * cols) as f64;
                     let i = (sy * sw + sx) * 3;
-                    row[sx * 3] = from_f64(self.sums[i] / cnt);
-                    row[sx * 3 + 1] = from_f64(self.sums[i + 1] / cnt);
-                    row[sx * 3 + 2] = from_f64(self.sums[i + 2] / cnt);
+                    for c in 0..3 {
+                        let value = if resident {
+                            (self.sums[i + c] as f32 * (1. / cnt as f32)) as f64
+                        } else {
+                            self.sums[i + c] / cnt
+                        };
+                        row[sx * 3 + c] = from_f64(value);
+                    }
                 }
             });
         ImageBuf::from_data(sw as u32, self.small_h as u32, out)
@@ -1158,6 +1182,26 @@ pub fn blur_scattered_field_controlled_progress(
     checkpoint: impl FnMut() -> bool,
     component_complete: impl FnMut(),
 ) -> Option<Vec<f32>> {
+    blur_field::<false>(backend, small, plan, checkpoint, component_complete)
+}
+
+/// Match add_scaled_per_channel.wgsl in a whole-frame export. Each sigma
+/// rounds its product and sum separately. A tiled export instead accumulates
+/// on the host in f64 and rounds once at the end.
+pub fn blur_resident_field(
+    backend: &dyn ComputeBackend, small: &ImageBuf,
+    plan: &spektrafilm_gpu::DiffusionGpuPlan, checkpoint: impl FnMut() -> bool,
+    component_complete: impl FnMut(),
+) -> Option<Vec<f32>> {
+    if u64::from(small.width) * u64::from(small.height) > 1024 * 1024 { return None; }
+    blur_field::<true>(backend, small, plan, checkpoint, component_complete)
+}
+
+fn blur_field<const RESIDENT: bool>(
+    backend: &dyn ComputeBackend, small: &ImageBuf,
+    plan: &spektrafilm_gpu::DiffusionGpuPlan, checkpoint: impl FnMut() -> bool,
+    component_complete: impl FnMut(),
+) -> Option<Vec<f32>> {
     if plan.sigmas.len() > 1 {
         if plan.sigmas.len() != plan.coeffs.len() { return None; }
         if plan.sigmas.iter().all(|s| s.is_finite() && *s > 0.)
@@ -1175,7 +1219,7 @@ pub fn blur_scattered_field_controlled_progress(
                     valid = false;
                     return;
                 }
-                add_gaussian(&mut acc, src, &plan.coeffs[count]);
+                add_gaussian::<RESIDENT, _>(&mut acc, src, &plan.coeffs[count]);
                 count += 1;
                 component_complete();
             });
@@ -1183,10 +1227,10 @@ pub fn blur_scattered_field_controlled_progress(
             return Some(acc.into_iter().map(|v| v as f32).collect());
         }
         if let Some(blur) = backend.gaussian_blur_session(small) {
-            return accumulate_field(small, plan, checkpoint, component_complete, blur);
+            return accumulate_field::<RESIDENT>(small, plan, checkpoint, component_complete, blur);
         }
     }
-    accumulate_field(small, plan, checkpoint, component_complete,
+    accumulate_field::<RESIDENT>(small, plan, checkpoint, component_complete,
         |sigma| backend.gaussian_blur(small, sigma))
 }
 
@@ -1202,7 +1246,7 @@ pub fn blur_preview_field_controlled_progress(
     blur_scattered_field_controlled_progress(backend, small, plan, checkpoint, component_complete)
 }
 
-fn accumulate_field(
+fn accumulate_field<const RESIDENT: bool>(
     small: &ImageBuf,
     plan: &spektrafilm_gpu::DiffusionGpuPlan,
     checkpoint: impl FnMut() -> bool,
@@ -1210,10 +1254,10 @@ fn accumulate_field(
     blur: impl FnMut(f32) -> ImageBuf,
 ) -> Option<Vec<f32>> {
     if small.data.len() != (small.width as usize).checked_mul(small.height as usize)?.checked_mul(3)? { return None; }
-    accumulate_shape([small.width, small.height], plan, checkpoint, component_complete, blur)
+    accumulate_shape::<RESIDENT>([small.width, small.height], plan, checkpoint, component_complete, blur)
 }
 
-fn add_gaussian<T: Copy + Sync + Into<f64>>(acc: &mut [f64], data: &[T], cf: &[f32; 3]) {
+fn add_gaussian<const RESIDENT: bool, T: Copy + Sync + Into<f64>>(acc: &mut [f64], data: &[T], cf: &[f32; 3]) {
     use rayon::prelude::*;
     // Keep each channel's sigma additions in their original order. Consume
     // either the direct f32 map or the scalar fallback without a copy.
@@ -1221,14 +1265,18 @@ fn add_gaussian<T: Copy + Sync + Into<f64>>(acc: &mut [f64], data: &[T], cf: &[f
     acc.par_chunks_mut(STRIP).zip(data.par_chunks(STRIP))
         .for_each(|(dst, src)| {
             for (a, b) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
-                a[0] += cf[0] as f64 * b[0].into();
-                a[1] += cf[1] as f64 * b[1].into();
-                a[2] += cf[2] as f64 * b[2].into();
+                for c in 0..3 {
+                    if RESIDENT {
+                        a[c] = (a[c] as f32 + cf[c] * b[c].into() as f32) as f64;
+                    } else {
+                        a[c] += cf[c] as f64 * b[c].into();
+                    }
+                }
             }
         });
 }
 
-fn accumulate_shape(
+fn accumulate_shape<const RESIDENT: bool>(
     [width, height]: [u32; 2], plan: &spektrafilm_gpu::DiffusionGpuPlan,
     mut checkpoint: impl FnMut() -> bool, mut component_complete: impl FnMut(),
     mut blur: impl FnMut(f32) -> ImageBuf,
@@ -1240,7 +1288,7 @@ fn accumulate_shape(
         let blur = blur(sigma);
         if blur.width != width || blur.height != height
             || blur.data.len() != acc.len() { return None; }
-        add_gaussian(&mut acc, &blur.data, cf);
+        add_gaussian::<RESIDENT, _>(&mut acc, &blur.data, cf);
         component_complete();
     }
     if !checkpoint() { return None; }
@@ -1351,6 +1399,28 @@ mod exact_descriptor_tests {
 mod resident_prepass_tests {
     use super::*;
     use spektrafilm_gpu::cpu_backend::CpuBackend;
+
+    #[test]
+    fn resident_box_and_gaussian_round_each_step_but_tiled_keeps_f64() {
+        let data = [16_777_216., 1., -16_777_216., 2.];
+        let image = ImageBuf::from_data(4, 1,
+            data.iter().flat_map(|&v| [from_f64(v); 3]).collect());
+        for resident in [true, false] {
+            let mut acc = DownsampleAccumulator::new(4, 1, 3);
+            acc.add_tile_with_rounding(&image, 0, 0, [0,0,3,1], resident).unwrap();
+            acc.add_tile_with_rounding(&image, 0, 0, [3,0,4,1], resident).unwrap();
+            let out = acc.finish_with_rounding(resident);
+            assert_eq!(out.data[..3], [from_f64(if resident {0.} else {1./3.}); 3]);
+            assert_eq!(out.data[3..], [from_f64(2.); 3]);
+        }
+        let (mut whole, mut tiled) = ([0.; 3], [0.; 3]);
+        for v in data {
+            add_gaussian::<true, _>(&mut whole, &[v; 3], &[1.; 3]);
+            add_gaussian::<false, _>(&mut tiled, &[v; 3], &[1.; 3]);
+        }
+        assert_eq!(whole, [2.; 3]);
+        assert_eq!(tiled, [3.; 3]);
+    }
 
     #[test]
     fn irregular_bands_accumulate_partial_cells_without_budget_roundup() {

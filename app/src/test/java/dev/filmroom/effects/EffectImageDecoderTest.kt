@@ -6,8 +6,11 @@ import android.graphics.ImageDecoder
 import java.nio.ByteBuffer
 import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.io.LoadedPhoto
+import dev.filmroom.io.PhotoException
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.io.formats.PhotoFormat
+import dev.filmroom.lifecycle.PrivateWorkRecovery
+import dev.filmroom.lifecycle.StartupRecoveryGate
 import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -30,6 +33,53 @@ class EffectImageDecoderTest {
     private fun record()=dev.filmroom.export.ExportJob(
         "00000000-0000-0000-0000-000000000001",1,dev.filmroom.model.EditorState(),6000,4000,
         dev.filmroom.io.ExportFormat.PNG,95,originalUri="content://test/raw")
+
+    @Test fun nativeImportWaitsForRecoveryWithoutBlockingPreviewOrCancelledReads()=runBlocking {
+        val cleanup=CompletableDeferred<PrivateWorkRecovery.Report>()
+        val gate=StartupRecoveryGate(this) { cleanup.await() }
+        var imports=0
+        var discarded=0
+        val value=loaded()
+        EffectImageDecoder(context,sourceRecord=record(),preferNativeRaw=true,recoveryGate=gate,
+            sourcePreviewRead={_,_,_->bitmap()},containerCheck={true},
+            importRaw={_,_->imports++;value},discardRaw={discarded++}).use { decoder ->
+            val cancelled=async(start=CoroutineStart.UNDISPATCHED) { decoder.read("cancelled",1600) }
+            assertFalse(cancelled.isCompleted)
+            cancelled.cancelAndJoin()
+            val pending=async(start=CoroutineStart.UNDISPATCHED) { decoder.read("raw",1600) }
+            assertFalse(pending.isCompleted)
+            assertEquals(0,imports)
+            withTimeout(5000) { decoder.read(record().originalUri!!,1600).recycle() }
+            assertTrue(decoder.usesPersistentPreview(record().originalUri!!))
+            assertEquals(0,imports)
+            cleanup.complete(PrivateWorkRecovery.Report(0,0))
+            assertSame(value.preview,pending.await())
+            assertEquals(1,imports)
+            value.preview.recycle()
+        }
+        assertEquals(1,discarded)
+    }
+
+    @Test fun platformFallbackRefusesFailedRecoveryUntilRetrySucceeds()=runBlocking {
+        var attempts=0
+        val gate=StartupRecoveryGate(this) { PrivateWorkRecovery.Report(0,if (++attempts==1) 2 else 0) }
+        var imports=0
+        val value=loaded()
+        EffectImageDecoder(context,recoveryGate=gate,systemRead={_,_,_,_->throw IOException()},
+            containerCheck={true},importRaw={_,_->imports++;value},discardRaw={}).use { decoder ->
+            try { decoder.read("raw",1600);fail("recovery failure must block native import") }
+            catch(error:PhotoException) {
+                assertEquals(PhotoException.Reason.STORAGE,error.reason)
+                assertEquals(listOf("2"),error.uiMessage?.args)
+            }
+            assertEquals(0,imports)
+            assertTrue(gate.retry())
+            assertSame(value.preview,decoder.read("raw",1600))
+            assertEquals(1,imports)
+            value.preview.recycle()
+        }
+        assertEquals(2,attempts)
+    }
 
     @Test fun persistentPreviewWinsWithoutOriginalAccessAndReportsAvailableBounds()=runBlocking {
         var reads=0

@@ -18,6 +18,13 @@ fn main(){
  println!("cargo:rustc-link-search=native={}",prefix.join("lib").display());
  println!("cargo:rustc-link-search=native={}",out.display());
  println!("cargo:rustc-link-lib=static=film_jxl_bridge");
+ // Use the same platform zlib as the DNG SDK and Android Deflater.
+ println!("cargo:rerun-if-changed=cpp/png/deflate.cpp");
+ let png_object=out.join("png_deflate.o");
+ let mut png=Command::new(&cxx);
+ png.args(["-std=c++17","-O3","-fPIC","-fvisibility=hidden","-Wall","-Wextra","-Werror","-c","cpp/png/deflate.cpp","-o"]).arg(&png_object);run(png);
+ let mut archive=Command::new(&ar);archive.arg("crs").arg(out.join("libfilm_png.a")).arg(png_object);run(archive);
+ println!("cargo:rustc-link-lib=static=film_png");
  // Before the libjxl archives: static link order matters.
  build_dng_sdk(&out,&cxx,&ar,&target,&prefix);
  for library in ["jxl_dec","jxl_threads","jxl_cms","hwy","brotlidec","brotlicommon"] {

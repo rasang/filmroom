@@ -6,6 +6,72 @@ import org.junit.Test
 
 class IdlePrewarmAdmissionTest {
     private val roomy=NativeMemorySnapshot(4L*1024*1024*1024,0,false)
+    @Test fun selectedDecodeAndItsFrontOverlapInEitherOrderButStillYieldToForeignWork()=runBlocking {
+        val selected=ImportPrewarmWindow()
+        val mib=NativeMemoryPolicy.MIB
+        val quick=NativeWorkReservations.quickAdmissionBytes()
+        withTimeout(5000) {
+            for(prewarmFirst in listOf(false,true)){
+                val limiter=NativeWorkLimiter()
+                val decodeStarted=CompletableDeferred<Unit>()
+                val prewarmStarted=CompletableDeferred<Unit>()
+                val cancelled=CompletableDeferred<Unit>()
+                val releaseDecode=CompletableDeferred<Unit>()
+                val releaseFront=CompletableDeferred<Unit>()
+                val decode=async(selected) {
+                    if(prewarmFirst)prewarmStarted.await()
+                    limiter.run(512L*mib,{roomy}){decodeStarted.complete(Unit);releaseDecode.await()}
+                }
+                val front=async(selected) {
+                    if(!prewarmFirst)decodeStarted.await()
+                    limiter.tryRunIdle(64L*mib,roomy,{cancelled.complete(Unit)},quick){
+                        prewarmStarted.complete(Unit)
+                        releaseFront.await()
+                        "published"
+                    }
+                }
+                prewarmStarted.await();decodeStarted.await()
+                assertFalse(cancelled.isCompleted)
+                assertEquals(2,limiter.activeCount())
+                assertEquals((64L+512+32)*mib,limiter.reservedBytes())
+                val foreign=async(ImportPrewarmWindow()) { limiter.run(64L*mib,{roomy}){"foreign"} }
+                cancelled.await()
+                assertFalse(foreign.isCompleted)
+                releaseFront.complete(Unit)
+                assertEquals("published",front.await())
+                assertEquals("foreign",foreign.await())
+                releaseDecode.complete(Unit);decode.await()
+                assertEquals(0,limiter.activeCount())
+                assertEquals(0L,limiter.reservedBytes())
+            }
+        }
+    }
+
+    @Test fun matchingWindowNeverSpendsQuickHeadroomOrAdmitsAForeignFront()=runBlocking {
+        val selected=ImportPrewarmWindow()
+        val mib=NativeMemoryPolicy.MIB
+        val quick=NativeWorkReservations.quickAdmissionBytes()
+        val capacity=(512+16+64+16)*mib+quick-1
+        val tight=roomy.copy(availableBytes=capacity*2+64*mib)
+        val limiter=NativeWorkLimiter()
+        withTimeout(5000) {
+            withContext(selected) {
+                limiter.run(512L*mib,{tight}) {
+                    assertNull(limiter.tryRunIdle(64L*mib,tight,{},quick){error("QUICK headroom")})
+                    withContext(ImportPrewarmWindow()) {
+                        assertNull(limiter.tryRunIdle(64L*mib,roomy,{},quick){error("different selection")})
+                    }
+                }
+                var cancelled=false
+                limiter.tryRunIdle(64L*mib,tight,{cancelled=true},quick) {
+                    limiter.run(512L*mib,{tight}) { assertTrue(cancelled) }
+                }
+            }
+        }
+        assertEquals(0L,limiter.reservedBytes())
+        assertEquals(0,limiter.activeCount())
+    }
+
     @Test fun highZoomLeavesRoomForQuickWithoutChargingItsBytesTwice()=runBlocking {
         val limiter=NativeWorkLimiter()
         val mib=NativeMemoryPolicy.MIB

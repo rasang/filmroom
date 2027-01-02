@@ -24,9 +24,7 @@ struct Params {
 
 fn interp_channel(xq: f32, gamma_inv_c: f32, channel: u32) -> f32 {
     let k = params.k;
-    if k == 0u {
-        return 0.0;
-    }
+    if k == 0u || k > arrayLength(&log_exposure) || k > arrayLength(&density_curves) / 3u { return 0.0; }
     // First and last x-axis values for this channel.
     let xa0 = log_exposure[0] * gamma_inv_c;
     let xa_last = log_exposure[k - 1u] * gamma_inv_c;
@@ -77,9 +75,7 @@ fn interp_channel(xq: f32, gamma_inv_c: f32, channel: u32) -> f32 {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel_idx = gid.x;
     let total = params.width * params.height;
-    if pixel_idx >= total {
-        return;
-    }
+    if pixel_idx >= total || pixel_idx >= min(arrayLength(&log_raw), arrayLength(&output)) / 3u { return; }
     let base = pixel_idx * 3u;
     output[base] = interp_channel(log_raw[base], params.gamma_inv.x, 0u);
     output[base + 1u] = interp_channel(log_raw[base + 1u], params.gamma_inv.y, 1u);

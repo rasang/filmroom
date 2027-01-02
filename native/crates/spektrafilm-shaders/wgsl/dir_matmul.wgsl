@@ -28,6 +28,7 @@ struct Params {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= params.n_pixels { return; }
+    if idx >= min(arrayLength(&density_cmy), arrayLength(&correction)) / 3u { return; }
     let base = idx * 3u;
 
     var silver: vec3<f32> = vec3<f32>(

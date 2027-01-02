@@ -34,6 +34,10 @@ pub struct GpuDiagnostics {
     /// Scoped descriptor requests, uncacheable requests, cache hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind_groups: Option<[u64; 3]>,
+    /// Prepass/prefix/suffix submits, camera joins/budget/other, fresh/reused
+    /// primary mappings, deferred outputs, and writer queue capacity stalls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export_counters: Option<[u64; 10]>,
     pub cpu_fallbacks: u64,
     pub reason: String,
     pub startup_self_test_passed: bool,
@@ -65,6 +69,7 @@ impl AdrenoDensityBackend {
             accelerated_stage: "density_curve_interp",
             gpu_batches: 0,
             bind_groups: None,
+            export_counters: None,
             cpu_fallbacks: 0,
             reason: if enabled {
                 "GPU unavailable on this build/device"

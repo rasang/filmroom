@@ -11,9 +11,10 @@ pub(super) struct Pass {
     uniforms: HashMap<(&'static str, u8), VaryingUniform>,
     uniform_runs: HashMap<&'static str, u8>,
     active_uniforms: bool,
+    index_new_storage: bool,
     bindings: BindGroupCache,
     // Immutable device tables may be shared, but each role retains at most
-    // one generation in this pass. At most two upload primaries rotate.
+    // one generation in this pass. File uploads can use their spare CPU plane.
     tables: HashMap<&'static str, Buffer>,
     fields: [Option<ResidentField>; 2],
     uncached_fields: [bool; 2],
@@ -25,6 +26,8 @@ pub(super) struct Pass {
     // allowance. It can only be retired unmapped after the final fence.
     surfaces: [Option<Buffer>; 9],
     plane_bytes: u64,
+    // Extra room is charged only to the mapped output in this phase.
+    output_bytes: u64,
     constants_only: bool,
     resident_axis: bool,
 }
@@ -135,6 +138,7 @@ fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool, resident
         uniforms: Default::default(),
         uniform_runs: Default::default(),
         active_uniforms: false,
+        index_new_storage: false,
         bindings: Default::default(),
         tables: Default::default(),
         fields: Default::default(),
@@ -143,6 +147,7 @@ fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool, resident
         bytes: 0,
         surfaces: Default::default(),
         plane_bytes,
+        output_bytes: 0,
         constants_only,
         resident_axis,
     });
@@ -165,6 +170,7 @@ impl Pass {
         if !self.transferable() || self.device != *device || (!physical && limit == 0) { return None; }
         self.identity = Default::default();
         self.plane_bytes = limit;
+        self.output_bytes = 0;
         self.resident_axis = physical;
         let mut budget = if physical { 28 << 20 } else { u64::MAX };
         for (i, slot) in self.surfaces.iter_mut().enumerate() {
@@ -259,10 +265,15 @@ struct BindGroupCache {
     groups: HashMap<BindingKey, wgpu::BindGroup>,
 }
 
+// The fused vertical grain + print + scan + gamut kernel has the largest
+// descriptor: eight storage buffers and four uniforms. Include all twelve
+// identities even when only the last binding (e.g. gamut table) changes.
+const MAX_KEY_BUFFERS: usize = 12;
+
 #[derive(Hash, PartialEq, Eq)]
 struct BindingKey {
     layout: wgpu::BindGroupLayout,
-    buffers: [u64; 9],
+    buffers: [u64; MAX_KEY_BUFFERS],
     views: Vec<(u8, u64, Option<wgpu::BufferSize>)>,
 }
 
@@ -275,7 +286,7 @@ impl BindGroupCache {
     }
 
     fn key(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> Option<BindingKey> {
-        let mut buffers = [0; 9];
+        let mut buffers = [0; MAX_KEY_BUFFERS];
         let mut views = Vec::new();
         if desc.entries.is_empty() || desc.entries.len() > buffers.len() { return None; }
         for (i, entry) in desc.entries.iter().enumerate() {
@@ -376,7 +387,7 @@ pub(super) fn track_table(device: &Device, role: &'static str, buffer: &Buffer) 
     if let Some(old) = old { forget(device, &old); }
 }
 
-pub(super) fn track_upload(device: &Device, buffer: &Buffer) {
+pub(super) fn track_upload(device: &Device, buffer: &Buffer, file_primary: bool) {
     let old = with_pass(device, |pass| {
         if pass.constants_only || pass.resident_axis { return None; }
         if let Some(i) = pass.uploads.iter().position(|b| b == buffer) {
@@ -384,7 +395,7 @@ pub(super) fn track_upload(device: &Device, buffer: &Buffer) {
         }
         pass.bindings.track(buffer);
         pass.uploads.push_back(buffer.clone());
-        (pass.uploads.len() > 2).then(|| pass.uploads.pop_front()).flatten()
+        (pass.uploads.len() > 2 + usize::from(file_primary)).then(|| pass.uploads.pop_front()).flatten()
     }).flatten();
     if let Some(old) = old { forget(device, &old); }
 }
@@ -441,15 +452,21 @@ pub(super) struct UniformRun<'a>(Option<&'a Device>);
 
 pub(super) fn begin_uniforms(device: &Device) -> UniformRun<'_> {
     let owner = with_pass(device, |pass| {
-        !pass.constants_only && !std::mem::replace(&mut pass.active_uniforms, true)
+        // A nested encoder does not own cancellation cleanup. Stop adding
+        // fresh strong handles until the next top-level run, even if a
+        // callback reenters repeatedly before this submission completes.
+        let owner = !pass.constants_only && !std::mem::replace(&mut pass.active_uniforms, true);
+        pass.index_new_storage = owner;
+        owner
     }).unwrap_or(false);
     UniformRun(owner.then_some(device))
 }
 
 impl UniformRun<'_> {
-    pub(super) fn complete(self) {
-        if let Some(device) = self.0 {
+    pub(super) fn complete(mut self) {
+        if let Some(device) = self.0.take() {
             with_pass(device, |pass| {
+                pass.active_uniforms = false;
                 for entry in pass.uniforms.values_mut() { entry.busy = false; }
                 pass.uniform_runs.clear();
             });
@@ -460,19 +477,31 @@ impl UniformRun<'_> {
 impl Drop for UniformRun<'_> {
     fn drop(&mut self) {
         if let Some(device) = self.0 {
-            with_pass(device, |pass| pass.active_uniforms = false);
+            // The encoder was interrupted. Descriptors hold strong handles
+            // to planes that may never retire. Rebuild the index from real
+            // owners only. Leave busy uniforms alone until a completed run.
+            let stale = with_pass(device, |pass| {
+                pass.active_uniforms = false;
+                pass.reset_bindings()
+            });
+            drop(stale);
         }
     }
 }
 
-/// A parameter buffer is single-use until the final map proves completion.
-/// Axis and resampling jobs each receive a distinct slot in dispatch order.
+/// A parameter buffer is single-use until the encoder has submitted all
+/// consumers. Further queue writes belong to the next submission. Repeated
+/// jobs receive distinct slots in dispatch order.
 /// Keep unusual long chains on the existing immutable fallback.
 pub(super) fn varying_uniform(device: &Device, queue: &wgpu::Queue, role: &'static str, data: &[u8]) -> Option<Buffer> {
     if data.is_empty() || data.len() > 1024 || data.len() % 4 != 0 { return None; }
     let (key, old) = with_pass(device, |pass| {
         if !pass.active_uniforms { return None; }
-        let index = if matches!(role, "preview_axis_params" | "optical_resampling_params" | "diff_mix_params") {
+        // A cold pass crosses many combinations of clipped tile sizes,
+        // mapped inputs and readbacks. Keep the buffer identity stable
+        // across sizes, but never alias two jobs in the same submission.
+        let index = if matches!(role, "preview_axis_params" | "optical_resampling_params"
+            | "diff_mix_params" | "halation_blur_params" | "halation_acc_params" | "dir_blur_params") {
             let cursor = pass.uniform_runs.entry(role).or_default();
             if *cursor >= 64 { return None; }
             *cursor += 1;
@@ -550,13 +579,14 @@ pub(super) enum Slot { Input, Output, Temp0, Temp1, Temp2, Completion, Aux0, Aux
 
 pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) -> Buffer {
     let reservation = with_pass(device, |pass| {
-        (pass.surfaces[slot as usize].take(), pass.plane_bytes)
+        let size = if matches!(slot, Slot::Output) { pass.output_bytes.max(desc.size) } else { desc.size };
+        (pass.surfaces[slot as usize].take(), pass.plane_bytes, size)
     });
-    let Some((old, plane)) = reservation else {
+    let Some((old, plane, size)) = reservation else {
         return device.census_create_buffer(desc);
     };
     if let Some(buffer) = old {
-        if buffer.usage().contains(desc.usage) && buffer.size() >= desc.size {
+        if buffer.usage().contains(desc.usage) && buffer.size() >= size {
             return buffer;
         }
         forget(device, &buffer);
@@ -564,9 +594,26 @@ pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) 
     }
     let mut next = desc.clone();
     if !matches!(slot, Slot::Completion | Slot::Aux0 | Slot::Aux1 | Slot::Aux2) {
-        next.size = next.size.max(plane);
+        next.size = size.max(plane);
     }
-    device.census_create_buffer(&next)
+    let buffer = device.census_create_buffer(&next);
+    // Allow the very first dispatch to populate the descriptor cache.
+    // Tracking is not retirement: only a completed ticket can return a
+    // surface to its slot. An interrupted run releases the descriptor.
+    if matches!(slot, Slot::Input | Slot::Output | Slot::Temp0 | Slot::Temp1 | Slot::Temp2)
+        && desc.usage.contains(BufferUsages::STORAGE)
+    {
+        with_pass(device, |pass| {
+            if pass.active_uniforms && pass.index_new_storage && pass.plane_bytes != 0 && !pass.resident_axis {
+                pass.bindings.track(&buffer);
+            }
+        });
+    }
+    buffer
+}
+
+pub(super) fn reserve_output(device: &Device, bytes: u64) {
+    with_pass(device, |pass| pass.output_bytes = bytes);
 }
 
 pub(super) fn retire(device: &Device, slot: Slot, buffer: &Buffer) {
@@ -630,6 +677,90 @@ pub(super) fn discard_surfaces(device: &Device) {
 mod tests {
     use super::*;
     use super::super::WgpuBackend;
+
+    #[test]
+    fn first_binding_survives_completion_but_cancelled_planes_do_not_accumulate() {
+        let Some(gpu) = WgpuBackend::new() else { return; };
+        let device = &gpu.device;
+        let _pass = begin_export(device, 128);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false, min_binding_size: None,
+                }, count: None,
+            }],
+        });
+        let make = |size| acquire(device, Slot::Output, &BufferDescriptor {
+            label: None, size, usage: BufferUsages::STORAGE, mapped_at_creation: false,
+        });
+        let bind = |buffer: &Buffer| bind_group(device, &wgpu::BindGroupDescriptor {
+            label: None, layout: &layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        });
+        let counts = || with_pass(device, |p| (p.bindings.ids.len(), p.bindings.groups.len())).unwrap();
+        let first = begin_uniforms(device);
+        let output = make(128);
+        let group = bind(&output);
+        assert_eq!(counts(), (1, 1));
+        assert!(with_pass(device, |p| p.surfaces[Slot::Output as usize].is_none()).unwrap());
+        for _ in 0..8 {
+            let nested = begin_uniforms(device);
+            let _descriptor = bind(&make(128));
+            drop(nested);
+            assert_eq!(counts(), (1, 1));
+        }
+        first.complete();
+        retire(device, Slot::Output, &output);
+        let second = begin_uniforms(device);
+        let reused = make(128);
+        assert_eq!(bind(&reused), group);
+        retire(device, Slot::Output, &reused);
+        let larger = make(160);
+        assert_ne!(larger, output);
+        assert_eq!(counts(), (1, 0));
+        assert_ne!(bind(&larger), group);
+        drop(second);
+        assert_eq!(counts(), (0, 0));
+        for _ in 0..8 {
+            let aborted = begin_uniforms(device);
+            let _descriptor = bind(&make(128));
+            assert_eq!(counts(), (1, 1));
+            drop(aborted);
+            assert_eq!(counts(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn only_output_uses_the_admitted_capture_tail_and_reuses_it_until_phase_exit() {
+        let Some(gpu) = WgpuBackend::new() else { return; };
+        let device = &gpu.device;
+        let _owner = export_phases(device);
+        let make = |slot, size| acquire(device, slot, &BufferDescriptor {
+            label: Some("capture_tail"),
+            size,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        {
+            let _first = begin_export(device, 128);
+            reserve_output(device, 160);
+            let first = make(Slot::Output, 112);
+            let other = make(Slot::Temp0, 112);
+            assert_eq!((first.size(), other.size()), (160, 128));
+            retire(device, Slot::Temp0, &other);
+            retire(device, Slot::Output, &first);
+            let second = make(Slot::Output, 152);
+            assert_eq!(first, second);
+            retire(device, Slot::Output, &second);
+        }
+        let _second = begin_export(device, 128);
+        let next = make(Slot::Output, 120);
+        assert_eq!(next.size(), 128);
+        retire(device, Slot::Output, &next);
+    }
 
     #[test]
     fn phase_transfer_keeps_only_compatible_retired_planes() {
@@ -772,6 +903,52 @@ mod tests {
     }
 
     #[test]
+    fn fused_optical_layout_keys_all_twelve_bindings() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let device = &gpu.device;
+        let _scope = begin(device, 128);
+        let uniform = constant(device, &BufferInitDescriptor {
+            label: None, contents: &[0; 16], usage: BufferUsages::UNIFORM,
+        }).unwrap();
+        let storage = |v| constant(device, &BufferInitDescriptor {
+            label: Some("gaussian_kernel"), contents: &[v; 16], usage: BufferUsages::STORAGE,
+        }).unwrap();
+        let first = storage(1);
+        let second = storage(2);
+        let is_uniform = |i: u32| matches!(i, 0 | 2 | 9 | 10);
+        let entries = (0..12).map(|binding| wgpu::BindGroupLayoutEntry {
+            binding, visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: if is_uniform(binding) { wgpu::BufferBindingType::Uniform }
+                    else { wgpu::BufferBindingType::Storage { read_only: true } },
+                has_dynamic_offset: false, min_binding_size: None,
+            }, count: None,
+        }).collect::<Vec<_>>();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None, entries: &entries,
+        });
+        let make = |last: &Buffer| {
+            let entries = (0..12).map(|binding| {
+                let buf = if binding == 11 { last } else if is_uniform(binding) { &uniform } else { &first };
+                wgpu::BindGroupEntry { binding, resource: buf.as_entire_binding() }
+            }).collect::<Vec<_>>();
+            bind_group(device, &wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries })
+        };
+        let before = binding_counts();
+        let a = make(&first);
+        assert_eq!(a, make(&first));
+        assert_ne!(a, make(&second));
+        assert_eq!(a, make(&first));
+        let after = binding_counts();
+        assert_eq!(std::array::from_fn(|i| after[i] - before[i]), [4, 0, 2]);
+        forget(device, &first);
+        assert_eq!(with_pass(device, |p| p.bindings.groups.len()), Some(0));
+    }
+
+    #[test]
     fn mutable_uniform_is_not_reused_before_completion() {
         let Some(gpu) = WgpuBackend::new() else {
             assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
@@ -794,6 +971,30 @@ mod tests {
         assert_eq!(axis(4), horizontal);
         assert_eq!(axis(5), vertical);
         assert_eq!(with_pass(device, |p| p.bytes()), Some(112));
+    }
+
+    #[test]
+    fn different_tile_shapes_reuse_distinct_uniforms_after_submission() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let device = &gpu.device;
+        let _scope = begin(device, 1024);
+        for role in ["halation_blur_params", "halation_acc_params", "dir_blur_params"] {
+            let encode = |n| varying_uniform(device, &gpu.queue, role, &[n; 16]);
+            let run = begin_uniforms(device);
+            let first = encode(1).unwrap();
+            let second = encode(2).unwrap();
+            assert_ne!(first, second);
+            run.complete();
+            let next = begin_uniforms(device);
+            assert_eq!(encode(3).unwrap(), first);
+            assert_eq!(encode(4).unwrap(), second);
+            next.complete();
+        }
+        gpu.queue.submit([]);
+        device.poll(wgpu::Maintain::Wait);
     }
 
     #[test]

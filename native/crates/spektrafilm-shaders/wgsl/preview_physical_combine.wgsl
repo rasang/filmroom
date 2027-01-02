@@ -24,7 +24,7 @@ struct CombineParams {
     raw_offset: u32,
     n_terms: u32,
     normalize: u32,
-    _pad0: u32,
+    linear_output: u32,
     scale: vec4<f32>,
     norm: vec4<f32>,
     // Optional per-channel (in_offset, stride_w, crop_x, crop_y) when raw_offset == 0xffffffffu.
@@ -162,8 +162,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         bad = true;
     }
 
-    let log10_inv = 1.0 / log(10.0);
     let qnan = bitcast<f32>(0x7fc00000u);
+    if cp.linear_output != 0u {
+        final_buf[base] = select(v0, qnan, bad);
+        final_buf[base + 1u] = select(v1, qnan, bad);
+        final_buf[base + 2u] = select(v2, qnan, bad);
+        return;
+    }
+    let log10_inv = 1.0 / log(10.0);
     let e0 = max(v0, 1e-10);
     let e1 = max(v1, 1e-10);
     let e2 = max(v2, 1e-10);

@@ -857,7 +857,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         }
         val exif=pngMetadata(photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,onMetadataIssue)
         return exportEncoded(width,height,ExportFormat.PNG,"暗房_原尺寸",onCommitted,onCleanupUncertain,onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=onGpsDiagnostic) { output,job ->
-            input.inputStream().buffered(256*1024).use { source ->
+            LinearSpoolInput(input).use { source ->
                 LinearRgbPng.encode(source,width,height,output,checkActive={job.ensureActive()},onRowEncoded={onProgress(it,height);onWork("encode",it.toLong(),height.toLong(),false)},colorSpace=colorSpace,iccProfile=profile,exifMetadata=exif,exportMillis=exportMillis,pixelPayload=pixelPayload)
             };onWork("encode",1,1,true);true
         }

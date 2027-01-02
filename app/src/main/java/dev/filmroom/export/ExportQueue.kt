@@ -757,7 +757,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     val preStarted=timing.mark()
                     val coroutine=currentCoroutineContext()
                     val asset=borderProvider.resolve(pre){coroutine.ensureActive()}
-                    val bytes=BorderCompositor.workingBytes(pre,asset)+(if(initial.parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L)
+                    val bytes=BorderCompositor.fileWorkingBytes(pre,asset)+(if(initial.parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L)
                     File(dir,"pre-imaging-input.rgb").also{target->
                         preImagingInput=target
                         BorderMemoryAdmission.withBudget(bytes,{NativeWorkReservations.snapshot(context)}){
@@ -871,10 +871,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     val borderContext=currentCoroutineContext()
                     val asset=withContext(Dispatchers.IO){borderProvider.resolve(border){borderContext.ensureActive()}}
                     val memory=android.app.ActivityManager.MemoryInfo().also{(context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(it)}
-                    if(memory.lowMemory || memory.availMem-memory.threshold<(BorderCompositor.workingBytes(border,asset)+imprintBudget)*4)throw OutOfMemoryError("border admission")
+                    if(memory.lowMemory || memory.availMem-memory.threshold<(BorderCompositor.fileWorkingBytes(border,asset)+imprintBudget)*4)throw OutOfMemoryError("border admission")
                     if(android.os.StatFs(dir.path).availableBytes<BorderExportPolicy.additionalDiskBytes(border)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
                     val coroutine=currentCoroutineContext()
-                    BorderMemoryAdmission.withBudget(BorderCompositor.workingBytes(border,asset)+imprintBudget,{NativeWorkReservations.snapshot(context)}) {
+                    BorderMemoryAdmission.withBudget(BorderCompositor.fileWorkingBytes(border,asset)+imprintBudget,{NativeWorkReservations.snapshot(context)}) {
                         if(initial.parameters.preImagingBorder)composeBoth{source,target,progress->
                             PreImagingInput.restoreHoles(source,target,border,asset,onProgress=progress){coroutine.ensureActive()}
                         } else {
@@ -892,7 +892,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 } ?: finalCrop?.let{crop->
                     if(android.os.StatFs(dir.path).availableBytes<CropCompositor.additionalDiskBytes(crop,initial.parameters.imprint.dateEnabled)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
                     val coroutine=currentCoroutineContext()
-                    BorderMemoryAdmission.withBudget(CropCompositor.workingBytes(crop)+imprintBudget,{NativeWorkReservations.snapshot(context)}){
+                    BorderMemoryAdmission.withBudget(CropCompositor.fileWorkingBytes(crop)+imprintBudget,{NativeWorkReservations.snapshot(context)}){
                         val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,crop.outputWidth,crop.outputHeight,monochromeFilm=initial.parameters.isMonochromeFilm)
                         if (ultraHdr) {
                             hdrPhotoMask = UltraHdrJpeg.photoMask(crop.outputWidth, crop.outputHeight, null, imprint,

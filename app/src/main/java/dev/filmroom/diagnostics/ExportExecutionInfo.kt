@@ -41,6 +41,13 @@ enum class ExportStageTime(val stage: String, val field: String) {
     WAIT_JOIN("in_wait_join", "exportWaitJoinMs"),
     WAIT_FINAL("in_wait_final", "exportWaitFinalMs"),
     UPLOAD("in_upload_worker", "exportUploadWorkerMs"),
+    // Worker intervals overlap the caller's waits. They are not additive.
+    MAP_ACQUIRE("in_map_acquire", "exportMapAcquireMs"),
+    MAP_FILL("in_map_fill", "exportMapFillMs"),
+    SOURCE_IO("in_source_io", "exportSourceIoMs"),
+    READBACK_WAIT("in_readback_wait", "exportReadbackWaitMs"),
+    READBACK_COPY("in_readback_copy", "exportReadbackCopyMs"),
+    QUEUE_CAPACITY("in_queue_capacity", "exportQueueCapacityMs"),
     BACKUP("in_backup_worker", "exportBackupWorkerMs"),
     LOG_WAIT("in_log_wait", "exportLogWaitMs"),
     FINISH_WAIT("in_finish_wait", "exportFinishWaitMs"),
@@ -126,7 +133,12 @@ enum class ExportStageTime(val stage: String, val field: String) {
     USER_COMPLETED("app_user_completed", "exportClickToCompletedMs"),
     USER_DONE("app_user_done","exportClickToDoneMs");
 
+    // Only compact the on-disk line for unusually dense stage sets. The
+    // semantic stem is stable if a stage is reordered. JSON always uses field.
+    internal val diskKey get()="x"+field.removePrefix("export").removeSuffix("Ms")
     companion object {
+        private val compactKeys by lazy { entries.associate { it.field to it.diskKey } }
+        internal fun diskKey(field:String)=compactKeys[field] ?: field
         private val nativeStages by lazy { ExportStageTime.entries.filterNot { it.stage.startsWith("app_") }.associateBy { it.stage } }
 
         fun fromNative(metrics: JSONObject): Map<ExportStageTime, Double> {

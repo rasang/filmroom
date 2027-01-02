@@ -34,6 +34,8 @@ fn generic_strip_rows(memory:u64,base:u64,width:usize)->usize {generic_strip_cap
 
 const BASE: u64 = 32 * MIB;
 const HALO: usize = 8;
+#[cfg(test)]
+mod integer_reference;
 mod sony_arw6;
 mod sony_bayer;
 mod integer_spool;
@@ -1222,7 +1224,7 @@ mod tests {
         let out = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(output)
+            .open(&output)
             .unwrap();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -1242,6 +1244,8 @@ mod tests {
             first = last;
         }
         out.sync_all().unwrap();
+        drop(out);
+        integer_reference::verify(Path::new(&input), &raw, Path::new(&output), None);
     }
     #[test]
     #[ignore]
@@ -1257,7 +1261,7 @@ mod tests {
         let out = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(output)
+            .open(&output)
             .unwrap();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -1277,6 +1281,8 @@ mod tests {
             first = last;
         }
         out.sync_all().unwrap();
+        drop(out);
+        integer_reference::verify(Path::new(&input), &raw, Path::new(&output), None);
     }
     fn synthetic(pattern: &str, odd: bool) -> RawImage {
         let mut camera = Camera::default();
@@ -1677,10 +1683,8 @@ mod tests {
                 let normalized=normalized_tile(&raw,&d,y,end-y,&cancel).unwrap();
                 let developed=pool.install(||crate::develop::develop_tile_cancel(&d,y,end-y,normalized,&cancel)).unwrap();
                 crate::develop::emit(&d,&out,&developed,y,first,last,&cancel).unwrap();first=last;}
-            out.sync_all().unwrap();drop(out);drop(raw);
-            let mut a=File::open(actual).unwrap();let mut b=File::open(expected).unwrap();assert_eq!(a.metadata().unwrap().len(),b.metadata().unwrap().len());
-            let mut left=vec![0u8;65536];let mut right=vec![0u8;65536];let mut compared=0u64;
-            loop{let n=a.read(&mut left).unwrap();if n==0{break}b.read_exact(&mut right[..n]).unwrap();assert_eq!(&left[..n],&right[..n],"linear bytes differ at {compared}");compared+=n as u64;}
+            out.sync_all().unwrap();drop(out);
+            let compared=integer_reference::verify(input,&raw,&expected,Some(&actual));
             assert_eq!(compared,probe.output_bytes);
             println!("NEF_ROW_REFERENCE id={} sensor={}x{} crop={},{},{},{} u16_samples={} linear_bytes={} PASS",fixture["id"],d.width,d.height,d.crop.x,d.crop.y,d.crop.w,d.crop.h,d.width*d.height,compared);
         }

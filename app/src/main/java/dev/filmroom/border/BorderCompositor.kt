@@ -15,6 +15,10 @@ object BorderCompositor {
     const val MAX_ATLAS_BYTES=16L*1024*1024
     private const val COVERAGE_ROUNDING = 1e-6
     fun workingBytes(s:BorderSnapshot,raster:BorderRaster):Long=s.sourceWidth*36L+s.outputWidth*36L+raster.residentBytes+128L*1024+if(s.composition.straightenDegrees!=0.0)FinalImageTileCache.workingBytes(s.sourceWidth,s.sourceHeight)+s.outputWidth*12L else 0L
+    internal fun fileWorkingBytes(s: BorderSnapshot, raster: BorderRaster) = workingBytes(s, raster) +
+        if (s.composition.straightenDegrees == 0.0)
+            FinalImageRows.nativeWorkingBytes(s.sourceWidth, s.outputWidth, s.outputHeight)
+        else 0L
     internal fun hdrPhotoArea(s: BorderSnapshot, raster: BorderRaster): (Double, Double) -> Boolean {
         val left = s.apertureLeft + s.featherRadius
         val top = s.apertureTop + s.featherRadius
@@ -33,7 +37,7 @@ object BorderCompositor {
         raster.validate(s)
         val effective=imprint?.frameRaster(s,raster) ?: raster
         val map=BorderSampling(s)
-        FinalImageRows.file(source,destination,s.sourceWidth,s.sourceHeight,s.outputWidth,s.outputHeight,map,checkActive,onProgress){y,first,second,fy,row->
+        FinalImageRows.file(source,destination,s.sourceWidth,s.sourceHeight,s.outputWidth,s.outputHeight,map,checkActive,onProgress,sampleNative=true){y,first,second,fy,row->
             composeSampledRow(s,effective,color,y,map,first,second,fy,row)
             imprint?.blendRow(y,row,color)
         }

@@ -295,6 +295,21 @@ impl GpuDensityAssembly {
     /// Extra bytes above the GPU tile plan. The assembled samples remain live
     /// through publication, but tile readback and PNG encoding are sequential.
     pub(crate) fn peak_reservation(&self, core_w:u32, core_h:u32) -> Option<u64> {
+        let maximum=self.peak_capture_samples(core_w,core_h)?;
+        let sample_bytes=u64::from(self.thumb_w).checked_mul(u64::from(self.thumb_h))?.checked_mul(48)?;
+        let tile_bytes=(maximum as u64).checked_mul(56)?.checked_add(16)?;
+        // render_tiles drops the linear RGB input before the next tile and
+        // returns before publish_sampled_negative starts. Credit only the
+        // core's host f32 RGB, already charged in the expanded tile budget.
+        // Keep all halo, driver, retained field and early-preview charges.
+        let core_pixels = u64::from(core_w.min(self.width)) * u64::from(core_h.min(self.height));
+        let released_input = core_pixels.checked_mul(std::mem::size_of::<[f32; 3]>() as u64)?;
+        let encode_extra = (2 * 1024 * 1024u64).saturating_sub(released_input);
+        sample_bytes.checked_add(tile_bytes.max(encode_extra))
+    }
+    /// Maximum on the regular tile grid, shared by admission and the
+    /// rotating mapped outputs. No assumption about equal edge counts.
+    pub(crate) fn peak_capture_samples(&self, core_w:u32, core_h:u32) -> Option<usize> {
         if core_w==0 || core_h==0 {return None;}
         let mut maximum=0usize;
         let mut y=0;
@@ -310,16 +325,7 @@ impl GpuDensityAssembly {
             }
             y=bottom;
         }
-        let sample_bytes=u64::from(self.thumb_w).checked_mul(u64::from(self.thumb_h))?.checked_mul(48)?;
-        let tile_bytes=(maximum as u64).checked_mul(56)?.checked_add(16)?;
-        // render_tiles drops the linear RGB input before the next tile and
-        // returns before publish_sampled_negative starts. Credit only the
-        // core's host f32 RGB, already charged in the expanded tile budget.
-        // Keep all halo, driver, retained field and early-preview charges.
-        let core_pixels = u64::from(core_w.min(self.width)) * u64::from(core_h.min(self.height));
-        let released_input = core_pixels.checked_mul(std::mem::size_of::<[f32; 3]>() as u64)?;
-        let encode_extra = (2 * 1024 * 1024u64).saturating_sub(released_input);
-        sample_bytes.checked_add(tile_bytes.max(encode_extra))
+        Some(maximum)
     }
     /// Bound the sample count for *any* alignment of a 1024x1024 core.
     /// sample_coordinate() floors equally spaced sample centers. A half-open

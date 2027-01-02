@@ -57,6 +57,42 @@ class PreviewTimingHostTest {
         val injected=missing.fields().mapValues{it.value.toString()}+("previewReleaseToDrawMs" to "123")
         assertNull(PreviewTimingSnapshot.parse(injected)!!.releaseToDrawMs)
     }
+    @Test fun coalescedMovesAndExactReleaseAreTimedOnlyAtTheirOwnDraw() {
+        val gesture=SliderGesture()
+        gesture.moved()
+        val first=PreviewTiming(100L){160L}.also{it.sliderMoved(gesture)}
+        repeat(3){gesture.moved()}
+        first.sliderSampled()
+        first.releaseBound(140L,gesture)
+        first.mark(PreviewTimingPoint.NEXT_DRAW)
+        val sample=first.snapshot(PreviewTimingTerminal.DRAW_CALLBACK)!!
+        assertEquals(SliderFrame(gesture.id,1,SliderFramePhase.SAMPLED),sample.slider)
+        assertNull(sample.releaseToDrawMs)
+        val last=PreviewTiming(136L){245L}
+        last.sliderMoved(gesture)
+        last.releaseBound(188L,gesture)
+        last.mark(PreviewTimingPoint.NEXT_DRAW)
+        val release=last.snapshot(PreviewTimingTerminal.DRAW_CALLBACK)!!
+        assertEquals(SliderFrame(gesture.id,4,SliderFramePhase.RELEASE,85L),release.slider)
+        assertEquals(57L,release.releaseToDrawMs)
+        assertEquals(release,SafeInfo.parse(SafeInfo(previewTiming=release).fields()).previewTiming)
+        val injected=release.fields().mapValues{it.value.toString()}+("previewSliderPhase" to "/private/input")
+        assertNull(PreviewTimingSnapshot.parse(injected)!!.slider)
+        val foreign=PreviewTiming(100L){160L}
+        foreign.sliderMoved(gesture)
+        foreign.releaseBound(150L,SliderGesture().apply{moved()})
+        assertNull(foreign.snapshot(PreviewTimingTerminal.CANCELLED)!!.releaseToDrawMs)
+    }
+
+    @Test fun dragRateGateKeepsTwoTerminalSlotsWithoutIncreasingTheCap() {
+        val gate=PreviewDiagnosticRateGate()
+        repeat(6){assertEquals(0L,gate.accept(100L,dragging=true))}
+        repeat(3){assertNull(gate.accept(101L,dragging=true))}
+        assertEquals(3L,gate.accept(150L))
+        assertEquals(0L,gate.accept(300L))
+        assertNull(gate.accept(400L))
+        assertEquals(1L,gate.accept(1100L))
+    }
     @Test fun safeInfoRoundTripsTypedTiming() {
         val data=PreviewTimingSnapshot(mapOf(PreviewTimingPoint.JNI_EXIT to 123),PreviewTimingTerminal.DRAW_CALLBACK,PreviewHandleState.COLD_HANDLE,9)
         val info=SafeInfo(previewTiming=data)

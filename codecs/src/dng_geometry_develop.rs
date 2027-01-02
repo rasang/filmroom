@@ -39,7 +39,24 @@ pub(super) fn write_region(
     let first = tile.y.max(bounds.y).max(rows.start);
     let last = (tile.y + tile.h).min(bounds.y + bounds.h).min(rows.end);
     if left >= right || first >= last { return Ok(()); }
+    #[cfg(target_endian = "little")]
+    {
+        let batch = if left == tile.x && right-left == tile.w && tile.w == bounds.w { 16 } else { 1 };
+        for y in (first..last).step_by(batch) {
+            if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
+            let offset=(y-tile.y)*tile.w + left - tile.x;
+            let count=(last-y).min(batch)*(right-left);
+            let data=&pixels.data[offset..offset+count];
+            if !data.iter().flatten().all(|v| v.is_finite()) {
+                return Err(err("INVALID_COLOR_METADATA", "develop"));
+            }
+            write_at_all(file, super::packed_rgb(data), (((y-bounds.y)*bounds.w+left-bounds.x)*12) as u64)
+                .map_err(|e| io_error(e,"spool"))?;
+        }
+    }
+    #[cfg(target_endian = "big")]
     let mut row = Vec::with_capacity((right - left) * 12);
+    #[cfg(target_endian = "big")]
     for y in first..last {
         if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
         row.clear();
@@ -129,13 +146,13 @@ pub(super) fn resample(
     emit_tile: impl FnMut(Rect, rawler::pixarray::Color2D<f32, 3>) -> Result<()>,
 ) -> Result<()> {
     resample_region(camera, width, height, Rect { x: 0, y: 0, w: width, h: height },
-        position, identity, clip_unit, cancel, emit_tile)
+        position, identity, false, clip_unit, cancel, emit_tile)
 }
 
 pub(super) fn resample_region(
     camera: &File, width: usize, height: usize, destination: Rect,
     position: impl Fn(usize, usize, usize) -> Result<[f64; 2]> + Sync,
-    identity: bool, clip_unit: bool, cancel: &AtomicBool,
+    identity: bool, shared_position: bool, clip_unit: bool, cancel: &AtomicBool,
     emit_tile: impl FnMut(Rect, rawler::pixarray::Color2D<f32, 3>) -> Result<()>,
 ) -> Result<()> {
     if width < 5 || height < 5 { return Err(err("INVALID_INPUT", "develop")); }
@@ -153,7 +170,10 @@ pub(super) fn resample_region(
             if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
             for xx in x..x + tw {
                 let mut p = [[0.; 2]; 3];
-                for (channel, point) in p.iter_mut().enumerate() {
+                // A lens with no lateral CA uses the same inverse geometry
+                // for all three channels. DNG per-plane warps stay independent.
+                let channels = if shared_position || identity { 1 } else { 3 };
+                for (channel, point) in p[..channels].iter_mut().enumerate() {
                     *point = if identity { [xx as f64, yy as f64] } else { position(xx, yy, channel)? };
                     let [sx, sy] = *point;
                     if !sx.is_finite() || !sy.is_finite() || sx < 0. || sy < 0.
@@ -184,23 +204,34 @@ pub(super) fn resample_region(
             }
             (window.as_slice(), sw, left, top)
         };
-        let source = |sx: usize, sy: usize, channel: usize| -> Result<f32> {
+        let rgb_at = |sx: usize, sy: usize| -> Result<&[u8]> {
             if sx < left || sx >= right || sy < top || sy >= bottom { return Err(err("INVALID_INPUT", "develop")); }
-            let i = ((sy - y0) * pitch + sx - x0) * 12 + channel * 4;
-            let value = f32::from_le_bytes(view[i..i + 4].try_into().unwrap());
-            if !value.is_finite() { return Err(err("INVALID_COLOR_METADATA", "develop")); }
-            Ok(value)
+            let i = ((sy - y0) * pitch + sx - x0) * 12;
+            Ok(&view[i..i + 12])
+        };
+        let value = |raw: &[u8], c: usize| f32::from_le_bytes(raw[c*4..c*4+4].try_into().unwrap());
+        let read_rgb = |sx,sy| -> Result<[f32;3]> {
+            let raw=rgb_at(sx,sy)?;
+            Ok(std::array::from_fn(|c| value(raw,c)))
         };
         let mut pixels = Vec::with_capacity(tw * th);
         for (i, positions) in positions.into_iter().enumerate() {
             if i % tw == 0 && cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
-            let mut pixel = [0f32; 3];
-            for channel in 0..3 {
-                pixel[channel] = if identity { source(x + i % tw, y + i / tw, channel)? } else {
-                    crate::dng_warp::sample_position(&kernel, width, height, positions[channel], channel, clip_unit, &source)?
-                };
-            }
-            pixels.push(pixel);
+            let rgb = if identity {
+                let p = read_rgb(x + i % tw, y + i / tw)?;
+                if !p.iter().all(|v| v.is_finite()) {return Err(err("INVALID_COLOR_METADATA","develop"));}
+                p
+            } else if shared_position || positions[0] == positions[1] && positions[0] == positions[2] {
+                crate::dng_warp::sample_channels(&kernel,width,height,positions[0],clip_unit,read_rgb)?
+            } else {
+                let mut p=[0.;3];
+                for c in 0..3 {
+                    p[c]=crate::dng_warp::sample_position(&kernel,width,height,positions[c],c,clip_unit,
+                        |sx,sy,ch| Ok(value(rgb_at(sx,sy)?,ch)))?;
+                }
+                p
+            };
+            pixels.push(rgb);
         }
         Ok(TilePixels::new_with(pixels, tw, th))
     }, emit_tile)

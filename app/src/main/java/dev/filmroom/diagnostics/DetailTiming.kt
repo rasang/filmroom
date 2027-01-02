@@ -2,6 +2,7 @@ package dev.filmroom.diagnostics
 
 import android.os.SystemClock
 import dev.filmroom.io.PhotoLimits
+import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
@@ -20,12 +21,14 @@ enum class DetailBackendReason(val id:String) {
     DISABLED("disabled_by_user"), NOT_BUILT("gpu_not_built"), ADMISSION_CPU("gpu_admission_cpu_attempt"), SHARED_METERING("shared_preview_metering_required"), MEMORY("gpu_detail_memory_budget"), UNAVAILABLE("gpu_unavailable"), PITCH("gpu_full_grid_pitch_required"), FIELD_BUDGET("gpu_global_field_budget"), HALO_BINDING("gpu_detail_halo_or_binding_budget"), FIELD_EXECUTION("gpu_global_field_execution_failed"), FIELD_CAPACITY("gpu_global_field_capacity_exceeded"), CHAIN_EXECUTION("gpu_detail_chain_execution_failed"), SETUP_PANICKED("gpu_setup_panicked"), NO_SUBMITS("gpu_no_confirmed_scientific_submits"), RESIDENT("approximate_resident_detail"), UNKNOWN("unknown");
     companion object { fun fromId(value:String)=entries.firstOrNull{it.id==value} ?: UNKNOWN }
 }
-enum class DetailRetirementReason { SOURCE_CHANGED, SCIENCE_CHANGED, ELIGIBILITY_CHANGED, BACKGROUND, ZOOM_OUT, MOTION, COMPARING, EXTERNAL_INVALIDATION, RESOURCE_PRESSURE, PROVIDER_ERROR, CLOSED }
+enum class DetailRetirementReason { SOURCE_CHANGED, SCIENCE_CHANGED, ELIGIBILITY_CHANGED, BACKGROUND, ZOOM_OUT, MOTION, COMPARING, EXTERNAL_INVALIDATION, RESOURCE_PRESSURE, PROVIDER_ERROR, CLOSED,
+    WORKER_BUSY, INTERACTION, PICKER, TIMEOUT, VIEWPORT_CHANGED, EXPORT, REPLACED }
 /** Fixed native fields only; counts are per successful operation, times are milliseconds. */
 enum class DetailNativeMetric(val id:String,val count:Boolean=false,val stage:Int?=null) {
     WORKER_QUEUE_MS("workerQueueMs"), ADMIT_MS("admitMs"), OUTPUT_MS("outputMs"),
     VALIDATION_MS("validationMs"), MAIN_HANDOFF_MS("mainHandoffMs"), PREFETCH_USED("prefetchUsed",true),
     BUSY_RETRIES("busyRetries",true), EXPORT_WAIT_MS("exportWaitMs"),
+    WORKER_BUSY_MS("workerBusyMs"), REQUEST_EDGE("requestEdge",true),
     FILM_LOG_BLOCKS("filmLogBlocks",true), FILM_LOG_PIXELS("filmLogPixels",true),
     FILM_LOG_HIT_PIXELS("filmLogHitPixels",true), SCATTER_PIXELS("scatterPixels",true),
     BOX_PIXELS("boxPixels",true), REUSED_ROWS("reusedRows",true), MAXIMUM_HITS("maximumHits",true),
@@ -177,6 +180,7 @@ class DetailTiming(
     private val now:()->Long={SystemClock.elapsedRealtime()},private val started:Long=now(),
     private val record:(DetailTimingSnapshot)->Unit=DetailDiagnostics::record,
 ):AbstractCoroutineContextElement(Key) {
+    internal val requestedAt get()=started
     val attempt=tokens.incrementAndGet()
     val context= contextToken ?: attempt
     private val points=java.util.EnumMap<DetailTimingPoint,Long>(DetailTimingPoint::class.java)
@@ -213,7 +217,9 @@ class DetailTiming(
         if(PhotoLimits.validSource(w,h)){width=w;height=h}
         val performance=result.optJSONObject("detailPerformance")
         nativeMetrics=DetailNativeMetric.entries.mapNotNull { metric ->
-            if(metric==DetailNativeMetric.EXPORT_WAIT_MS)return@mapNotNull nativeMetrics[metric]?.let{metric to it}
+            if(metric==DetailNativeMetric.EXPORT_WAIT_MS || metric==DetailNativeMetric.BUSY_RETRIES ||
+                metric==DetailNativeMetric.WORKER_BUSY_MS || metric==DetailNativeMetric.REQUEST_EDGE)
+                return@mapNotNull nativeMetrics[metric]?.let{metric to it}
             val raw=if(metric.stage==null)performance?.opt(metric.id)
                 else performance?.optJSONArray(metric.id)?.takeIf{it.length()==8}?.opt(metric.stage)
             (raw as? Number)?.toDouble()?.takeIf(metric::accepts)?.let{metric to it}
@@ -316,7 +322,11 @@ class DetailTiming(
         record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics,viewportCells=viewportCells,reusedCells=reusedCells,memory=memorySample,visibleRequest=visibleRequest,viewportRevision=viewportRevision,panUpWaitMs=panUpWaitMs,placement=placement))
     }
     fun monitor(job:Job){job.invokeOnCompletion{cause->if(cause!=null)failed(cause)}}
-    fun failed(error:Throwable){finish(if(error is CancellationException)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,detailDiagnosticFailure(error))}
+    fun failed(error:Throwable){
+        val failure=detailDiagnosticFailure(error)
+        if(failure==DetailDiagnosticFailure.WORKER_BUSY)retiring(DetailRetirementReason.WORKER_BUSY)
+        finish(if(error is CancellationException)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,failure)
+    }
     fun returned(){mark(DetailTimingPoint.RETURNED);if(patchOnly)return;scope.launch{delay(1000);finish(DetailTimingTerminal.DRAW_NOT_OBSERVED)}}
     @Synchronized fun drawn(){mark(DetailTimingPoint.FIRST_DRAW);finish(DetailTimingTerminal.DRAW_CALLBACK)}
     companion object Key:CoroutineContext.Key<DetailTiming> {
@@ -358,16 +368,33 @@ internal fun detailDiagnosticFailure(error:Throwable):DetailDiagnosticFailure=wh
 /** At most 8 records/sec, queue 16. No caller waits for disk or per-gesture telemetry. */
 internal object DetailDiagnostics {
     private val rate=PreviewDiagnosticRateGate();private val dropped=AtomicLong()
-    private val queue=Channel<DetailTimingSnapshot>(16)
-    init{CoroutineScope(SupervisorJob()+Dispatchers.IO).launch{for(record in queue)runCatching{
+    // Freeze a small, public subset once per owner. All derived tasks use the
+    // same recorder, including a late draw or retirement after a recipe change.
+    // No editor state, photo, user preset or path is retained by this queue.
+    internal fun recipe(parameters:EditorState)=SafeInfo(
+        film=FilmProfile.fromId(parameters.filmStock),
+        paper=PaperProfile.fromId(parameters.paperStock),
+        outputRoute=OutputRoute.fromId(parameters.outputRoute),
+        diffusionFilter=DiffusionProfile.fromId(parameters.diffusionFilter),
+        diffusionStrength=parameters.diffusionStrength.toDouble(),
+        diffusionSize=parameters.diffusionSize.toDouble(),
+        filmFormatMm=parameters.filmFormatMm.toDouble(),
+    )
+    internal fun forRecipe(parameters:EditorState?):(DetailTimingSnapshot)->Unit {
+        val frozen=parameters?.let(::recipe)
+        return { enqueue(it,frozen) }
+    }
+    private val queue=Channel<Pair<DetailTimingSnapshot,SafeInfo?>>(16)
+    init{CoroutineScope(SupervisorJob()+Dispatchers.IO).launch{for((record,recipe) in queue)runCatching{
         val suppressed=rate.accept(SystemClock.elapsedRealtime()) ?: return@runCatching
-        val info=SafeInfo(detailTiming=record.copy(suppressed=(suppressed+dropped.getAndSet(0)).coerceAtMost(1_000_000)))
+        val info=(recipe ?: SafeInfo()).copy(detailTiming=record.copy(suppressed=(suppressed+dropped.getAndSet(0)).coerceAtMost(1_000_000)))
         val id=Diagnostics.begin(Operation.PREVIEW_PRESENTATION,info)
         Diagnostics.end(id,when(record.terminal){DetailTimingTerminal.FAILED->Outcome.FAILED;DetailTimingTerminal.CANCELLED,DetailTimingTerminal.RETIRED,DetailTimingTerminal.STALE->Outcome.CANCELLED;else->Outcome.SUCCESS})
     }}}
-    fun record(record:DetailTimingSnapshot) {
+    fun record(record:DetailTimingSnapshot)=enqueue(record,null)
+    private fun enqueue(record:DetailTimingSnapshot,recipe:SafeInfo?) {
         // The experiment listens before disk throttling or queue rejection.
         dev.filmroom.roi.PreviewViewportEvents.publish(record)
-        if(!queue.trySend(record).isSuccess)dropped.updateAndGet{(it+1).coerceAtMost(1_000_000)}
+        if(!queue.trySend(record to recipe).isSuccess)dropped.updateAndGet{(it+1).coerceAtMost(1_000_000)}
     }
 }

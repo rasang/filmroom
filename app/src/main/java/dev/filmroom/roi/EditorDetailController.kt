@@ -47,8 +47,13 @@ internal fun preserveInwardFocus(peak:Double,zoom:Double,elapsedMs:Long,dx:Doubl
  * A 2x viewport can be larger than the original output allowance. Keep the hint inside
  * it and leave room for both one-pixel sampling gutters even at an image edge. */
 internal fun PixelRect.warmHint(zoom:Double,focus:Pair<Double,Double>?=null):PixelRect {
-    val scale=minOf(1.0,zoom/ORIGINAL_MIN_ZOOM,4094.0/width,4094.0/height,
+    val largest=minOf(1.0,zoom/ORIGINAL_MIN_ZOOM,4094.0/width,4094.0/height,
         kotlin.math.sqrt(ORIGINAL_DETAIL_PIXELS.toDouble()/width/height))
+    // Under a stationary pinch focus, center displacement is affine in
+    // inverse zoom. Aim halfway between the earliest admissible view and
+    // the 6x clamp. This halves the worst displacement of the old hint,
+    // which always assumed the pinch stopped at the first eligible frame.
+    val scale=(largest+minOf(largest,zoom/6.0))*.5
     val w=((width*scale).toInt()-2).coerceIn(1,width)
     val h=((height*scale).toInt()-2).coerceIn(1,height)
     // A further pinch around the same focal point shifts the visible center
@@ -174,6 +179,8 @@ class EditorDetailController(
     private var suspensionExpiry:Job?=null
     private var busyRetry:Job?=null
     private var busyAttempts=0
+    private data class BusyOrigin(val requestedAt:Long,val workerMs:Long,val exportMs:Long)
+    private var busyOrigin:BusyOrigin?=null
     private var session: EditorDetailSession? = null
     private var firstPresentation:DetailTiming?=null
     private var scheduler: DetailOutputScheduler? = null
@@ -274,7 +281,7 @@ class EditorDetailController(
                     SystemClock.uptimeMillis(),firstDrawTimeoutMillis))
                 if(request==generation && direct && !firstDraw && !suspended && !latestMoving) {
                     fallbackReason=DetailFailure.RenderFailed
-                    retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)
+                    retire(resetFailure=false,reason=DetailRetirementReason.TIMEOUT)
                 }
             }
         }
@@ -291,18 +298,25 @@ class EditorDetailController(
         if(suspended) {
             // A control DOWN or picker can end without a science change. Yield
             // immediately but keep only an existing, evictable, paid session.
-            if(opening!=null || busyRetry!=null)retire(reason=DetailRetirementReason.ELIGIBILITY_CHANGED)
+            if(opening!=null || busyRetry!=null)retire(reason=DetailRetirementReason.INTERACTION)
             scheduler?.yieldToInteraction()
             if(session!=null && suspensionExpiry==null) {
                 val request=generation
                 suspensionExpiry=scope.launch {
                     delay(INTERACTION_RETAIN_MS)
-                    if(request==generation && suspended)retire(reason=DetailRetirementReason.ELIGIBILITY_CHANGED)
+                    if(request==generation && suspended)retire(reason=DetailRetirementReason.INTERACTION)
                 }
             }
             return
         }
-        if(busyRetry!=null)return
+        if(busyRetry!=null) {
+            if(!moving && !comparing && effectiveZoom()>=ORIGINAL_MIN_ZOOM)return
+            retire(reason=when {
+                comparing -> DetailRetirementReason.COMPARING
+                moving -> DetailRetirementReason.MOTION
+                else -> DetailRetirementReason.ZOOM_OUT
+            })
+        }
         val photo=source ?: return
         val zoom=effectiveZoom()
         val visible=if(originalGrid && !comparing && zoom>=ORIGINAL_MIN_ZOOM)initialRegion(photo) else null
@@ -335,9 +349,10 @@ class EditorDetailController(
                     // same one-shot allowance as an explicit speculative build.
                     warmedRevision=revision
                     standby=true
+                    firstPresentation?.retiring(DetailRetirementReason.ZOOM_OUT)
                     firstPresentation?.finish(DetailTimingTerminal.RETIRED)
                     firstPresentation=null
-                    scheduler?.let { s -> s.setPaused(true);s.key?.let { s.update(it,null) } }
+                    scheduler?.let { s -> s.setPaused(true,DetailRetirementReason.ZOOM_OUT);s.key?.let { s.update(it,null) } }
                     if(session!=null)expireStandby()
                 }
                 return
@@ -361,7 +376,7 @@ class EditorDetailController(
             expiry?.cancel();expiry=null
             if(session!=null || openingStarted) {
                 val context=session?.diagnosticContext ?: openingTiming?.context
-                firstPresentation=DetailTiming(DetailAttemptKind.FIRST_PRESENTATION,context).apply {
+                firstPresentation=DetailTiming(DetailAttemptKind.FIRST_PRESENTATION,context,record=DetailDiagnostics.forRecipe(parameters)).apply {
                     mark(if(session!=null)DetailTimingPoint.WARM_READY else DetailTimingPoint.WARM_IN_PROGRESS)
                 }
             }
@@ -370,13 +385,13 @@ class EditorDetailController(
             if(retainContextWhileEditing()) {
                 // The full-source crop editor temporarily zooms out. Keep same-science ownership,
                 // but admit no new tiles/context builds while that editor does not need detail.
-                scheduler?.setPaused(true)
+                scheduler?.setPaused(true,DetailRetirementReason.ZOOM_OUT)
                 if(!openingStarted){openingTiming?.retiring(DetailRetirementReason.ZOOM_OUT);opening?.cancel();opening=null;openingTiming=null}
             } else if(session!=null || opening!=null)retire(reason=DetailRetirementReason.ZOOM_OUT)
             return
         }
         if(comparing) {
-            scheduler?.setPaused(true)
+            scheduler?.setPaused(true,DetailRetirementReason.COMPARING)
             // Keep an already-running same-key context build/result, but do not start work.
             if(!openingStarted){openingTiming?.retiring(DetailRetirementReason.COMPARING);opening?.cancel();opening=null;openingTiming=null}
             changed();return
@@ -409,7 +424,15 @@ class EditorDetailController(
         val params=parameters ?: return; val request=generation
         val requestedOriginal=originalGrid
         standby=hidden
-        val timing=DetailTiming(if(hidden)DetailAttemptKind.PREWARM else DetailAttemptKind.OPEN)
+        val origin=busyOrigin?.takeUnless{hidden}
+        val recordDetail=DetailDiagnostics.forRecipe(params)
+        val timing=DetailTiming(if(hidden)DetailAttemptKind.PREWARM else DetailAttemptKind.OPEN,
+            started=origin?.requestedAt ?: SystemClock.elapsedRealtime(),record=recordDetail)
+        origin?.let {
+            timing.increment(DetailNativeMetric.BUSY_RETRIES,busyAttempts)
+            timing.increment(DetailNativeMetric.WORKER_BUSY_MS,it.workerMs.coerceIn(0,604_800_000L).toInt())
+            timing.increment(DetailNativeMetric.EXPORT_WAIT_MS,it.exportMs.coerceIn(0,604_800_000L).toInt())
+        }
         openingTiming=timing;settlingRegion=requestedRegion
         val progress=if(originalGrid)OriginalBuildProgress() else null
         openingBuild=progress
@@ -488,7 +511,7 @@ class EditorDetailController(
                     }==true)throw DetailUnavailable("BUDGET_EXCEEDED")
                 } else require(maxOf(adopted.key.virtualFullWidth,adopted.key.virtualFullHeight)<=1536)
                 proofCompletedAt=progress?.completedAt
-                session=adopted; opened=null;busyAttempts=0
+                session=adopted; opened=null;busyAttempts=0;busyOrigin=null
                 timing.finish(DetailTimingTerminal.OPEN_READY)
                 if(!standby && firstPresentation==null)firstPresentation=timing.presentation()
                 val created=DetailOutputScheduler(object:TileProvider {
@@ -497,7 +520,7 @@ class EditorDetailController(
                     override fun originalPrediction()=firstRegion
                     override fun visibleGestureAtMs()=if(originalGrid && !latestMoving && !standby &&
                         !suspended && foreground && allowed && !comparing)visibleGesture() else null
-                    override fun startTiming()=adopted.diagnosticContext?.let{DetailTiming(if(adopted.regionOutput)DetailAttemptKind.REGION else DetailAttemptKind.TILE,it)}
+                    override fun startTiming()=adopted.diagnosticContext?.let{DetailTiming(if(adopted.regionOutput)DetailAttemptKind.REGION else DetailAttemptKind.TILE,it,record=recordDetail)}
                     override fun render(k:RenderKey,rect:PixelRect,cancelled:()->Boolean)=renderTimed(k,rect,cancelled,null)
                     override fun renderTimed(k:RenderKey,rect:PixelRect,cancelled:()->Boolean,timing:DetailTiming?):TileResult {
                         timing?.mark(DetailTimingPoint.WORKER_STARTED)
@@ -578,16 +601,23 @@ class EditorDetailController(
         }
         fallbackReason=failure
         if(originalGrid && !standby && failure==DetailFailure.WorkerBusy && busyAttempts<2) {
-            // A contested worker does not imply memory pressure. Let release wake
-            // us, but bound both the wait and the number of stale-signal retries.
-            retire(reason=DetailRetirementReason.PROVIDER_ERROR)
+            // One release is one retry opportunity. No lease or watchdog
+            // is held while the worker or queue remains occupied. Preserve
+            // the original visible start, including failed opens and waits.
+            val previous=busyOrigin
+            retire(reason=DetailRetirementReason.WORKER_BUSY)
             val token=generation
             val backoff=24L shl busyAttempts++
             busyRetry=scope.launch {
                 delay(backoff)
-                dev.filmroom.engine.ExportWorkAdmissions.awaitQueueRelease()
-                awaitIdle(350L)
+                val queue=SystemClock.elapsedRealtime()
+                ExportWorkAdmissions.awaitQueueRelease()
+                val worker=SystemClock.elapsedRealtime()
+                if(!awaitIdle(350L))NativeWorkReservations.awaitIdle()
                 if(token!=generation || disposed)return@launch
+                busyOrigin=BusyOrigin(timing.requestedAt,
+                    (previous?.workerMs ?: 0L)+(SystemClock.elapsedRealtime()-worker),
+                    (previous?.exportMs ?: 0L)+(worker-queue))
                 busyRetry=null
                 demand(latestMoving)
                 changed()
@@ -649,6 +679,7 @@ class EditorDetailController(
         deadline?.cancel();deadline=null;firstDraw=false;proofCompletedAt=null
         suspensionExpiry?.cancel();suspensionExpiry=null
         busyRetry?.cancel();busyRetry=null
+        if(reason!=DetailRetirementReason.WORKER_BUSY){busyOrigin=null;busyAttempts=0}
         expiry?.cancel();expiry=null;standby=false
         openingTiming?.retiring(reason);openingTiming=null;settlingRegion=null
         firstPresentation?.retiring(reason)
@@ -660,7 +691,7 @@ class EditorDetailController(
         retiringOpen?.cancel()
         if(retiringOpen!=null && !retiringOpen.isCompleted)retirementJobs+=retiringOpen
         opening=null;openingStarted=false;openingBuild=null;openingWait=null
-        scheduler?.close(); scheduler=null
+        scheduler?.retire(reason); scheduler=null
         session?.let(::closeOffMain); session=null
         if(resetFailure) {failedGeneration=-1;fallbackReason=null} else failedGeneration=generation
         changed()

@@ -28,7 +28,6 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> cmax: array<f32>;       // [n_l*n_h]
-@group(0) @binding(2) var<storage, read_write> img: array<f32>;  // [H*W*3]
 
 const PI: f32 = 3.141592653589793;
 
@@ -142,6 +141,8 @@ fn cam16_padc_inverse(rgb: vec3<f32>) -> vec3<f32> {
 fn c_max_lookup(l_in: f32, h: f32) -> f32 {
     let l_min = params.lspace.y;
     let l_max = params.lspace.z;
+    if params.n_l < 2u || params.n_h < 1u || params.n_h > 0x3fffffffu { return 0.0; }
+    if params.n_l > arrayLength(&cmax) / params.n_h { return 0.0; }
     let n_l = i32(params.n_l);
     let n_h = i32(params.n_h);
     let l = clamp(l_in, l_min, l_max);
@@ -154,6 +155,7 @@ fn c_max_lookup(l_in: f32, h: f32) -> f32 {
     let bin = i32(h_floor);
     let wrapped = select(bin, bin + n_h, bin < 0);
     let h_lo = select(wrapped, wrapped - n_h, wrapped >= n_h);
+    if h_lo < 0 || h_lo >= n_h { return 0.0; }
     let h_hi = select(h_lo + 1, 0, h_lo + 1 == n_h);
     let h_frac = h_idx - h_floor;
 
@@ -336,14 +338,7 @@ fn srgb_encode_channel(x_in: f32) -> f32 {
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pixel_idx = gid.x;
-    if pixel_idx >= params.n_pixels {
-        return;
-    }
-    let base = pixel_idx * 3u;
-    let rgb = vec3<f32>(img[base], img[base + 1u], img[base + 2u]);
+fn gamut_map(rgb: vec3<f32>) -> vec3<f32> {
     var out: vec3<f32>;
     if params.mode == 0u {
         out = compress_aces_rgc(rgb);
@@ -360,6 +355,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if post_mode >= 0.5 {
         out = clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
     }
+    return out;
+}
+
+@group(0) @binding(2) var<storage, read_write> img: array<f32>;  // [H*W*3]
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pixel_idx = gid.x;
+    if pixel_idx >= params.n_pixels {
+        return;
+    }
+    if pixel_idx >= arrayLength(&img) / 3u { return; }
+    let base = pixel_idx * 3u;
+    let rgb = vec3<f32>(img[base], img[base + 1u], img[base + 2u]);
+    let out = gamut_map(rgb);
     img[base] = out.x;
     img[base + 1u] = out.y;
     img[base + 2u] = out.z;

@@ -90,6 +90,41 @@ class ExportExecutionInfoHostTest {
         assertNull(ExportExecutionInfo.fromNativeResult(result(JSONObject())).gpuBindGroups)
         assertNull(SafeInfo.parse(mapOf("gpuBindHitPct" to "100.0")).gpuBindGroups)
     }
+    @Test fun asynchronousStageAndSubmissionBreakdownKeepsUnitsAndFitsPersistedExport() {
+        val stages=linkedMapOf("in_map_acquire" to "exportMapAcquireMs", "in_map_fill" to "exportMapFillMs",
+            "in_source_io" to "exportSourceIoMs","in_readback_wait" to "exportReadbackWaitMs",
+            "in_readback_copy" to "exportReadbackCopyMs","in_queue_capacity" to "exportQueueCapacityMs")
+        val counters=listOf("gpuPrepassSubmits","gpuPrefixSubmits","gpuSuffixSubmits","gpuCameraJoined",
+            "gpuCameraBudgetRejected","gpuCameraOtherRejected","gpuUploadAllocated","gpuUploadReused",
+            "gpuDeferredTiles","gpuQueueStalls")
+        val native=result(JSONObject().put("poolStatus","private_bounded").put("activePoolWorkers",6)
+            .put("admissionWaitMs",432.0).put("interactiveWaitMs",52.12))
+        val metrics=native.getJSONObject("metrics")
+        metrics.getJSONObject("gpu").put("exportCounters",org.json.JSONArray((1..10).toList()))
+            .put("bindGroups",org.json.JSONArray("[3264,139,2717]")).put("gpuBatches",496)
+        val rows=org.json.JSONArray()
+        for((i,name) in stages.keys.withIndex())rows.put(JSONObject().put("stage",name).put("elapsedMs",i+0.375))
+        for(stage in ExportStageTime.entries.filter { !it.stage.startsWith("app_") && it.stage !in stages })
+            rows.put(JSONObject().put("stage",stage.stage).put("elapsedMs",1372.1234567891234))
+        metrics.put("stages",rows)
+        val info=ExportExecutionInfo.fromNativeResult(native)
+        val typed=info.typedFields()
+        for((i,name) in counters.withIndex())assertEquals(name,i+1L,typed[name])
+        for((i,name) in stages.values.withIndex())assertEquals(name,i+0.375,typed[name])
+        val event=DiagnosticEvent(254327677676,12345,"e".repeat(32),124,617,Operation.EXPORT_RENDER,Stage.NATIVE_EXIT,info=info)
+        assertTrue("line size ${event.line().length}",event.line().toByteArray().size<=4096)
+        assertEquals(typed,DiagnosticEvent.parse(event.line())!!.info.typedFields())
+    }
+    @Test fun gpuCounterTupleIsOptionalAndAllOrNothing() {
+        val native=result(JSONObject())
+        val gpu=native.getJSONObject("metrics").getJSONObject("gpu")
+        assertNull(ExportExecutionInfo.fromNativeResult(native).gpuExportCounters)
+        for(bad in listOf("","1,2","\"1\"","1.0","null","-1","1800000001","true")) {
+            gpu.put("exportCounters",org.json.JSONArray("[$bad"+(if(bad.isEmpty())"" else ",")+"0,1,2,3,4,5,6,7,8]"))
+            assertNull(bad,ExportExecutionInfo.fromNativeResult(native).gpuExportCounters)
+        }
+        assertNull(SafeInfo.parse(mapOf("gpuUploadAllocated" to "1")).gpuExportCounters)
+    }
     @Test fun missingExecutionNeverInventsParallelUse() {
         val info=ExportExecutionInfo.fromNativeResult(JSONObject().put("gpu",JSONObject().put("active",false)))
         assertNull(info.exportPoolStatus);assertNull(info.exportWorkers);assertEquals(false,info.gpuActive)
