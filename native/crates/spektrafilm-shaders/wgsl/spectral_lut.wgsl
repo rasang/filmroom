@@ -55,14 +55,18 @@ struct Plane { v: vec3<f32>, dz: vec3<f32>, lo: vec3<f32>, hi: vec3<f32> }
 fn plane(i: u32, x: f32, y: f32, wx: vec4<f32>, wy: vec4<f32>) -> Plane {
     let a = corner(i);
     let b = corner(i + p.n * p.n);
+    // Consume the first two corners before loading the second pair.
+    let ab = cubic(a[0], b[0], a[1], b[1], wx);
+    let dy_ab = mix(a[2], b[2], x);
+    let dz_ab = mix(a[3], b[3], x);
+    let lo_ab = min(a[0], b[0]);
+    let hi_ab = max(a[0], b[0]);
     let c = corner(i + p.n);
     let d = corner(i + p.n * p.n + p.n);
-    let ab = cubic(a[0], b[0], a[1], b[1], wx);
     let cd = cubic(c[0], d[0], c[1], d[1], wx);
-    let value = cubic(ab, cd, mix(a[2], b[2], x), mix(c[2], d[2], x), wy);
-    let dz = mix(mix(a[3], b[3], x), mix(c[3], d[3], x), y);
-    return Plane(value, dz, min(min(a[0], b[0]), min(c[0], d[0])),
-                 max(max(a[0], b[0]), max(c[0], d[0])));
+    let value = cubic(ab, cd, dy_ab, mix(c[2], d[2], x), wy);
+    let dz = mix(dz_ab, mix(c[3], d[3], x), y);
+    return Plane(value, dz, min(lo_ab, min(c[0], d[0])), max(hi_ab, max(c[0], d[0])));
 }
 fn interpolate(cmy: vec3<f32>) -> vec3<f32> {
     let pos = (cmy - p.low) / (p.high - p.low) * f32(p.n - 1u);

@@ -27,6 +27,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let base = pixel_idx * 3u;
     let n = params.table_len;
+    if n == 0u || n > arrayLength(&density_table) / 3u { return; }
+    if n < 2u || params.x_max == params.x_min || params.gamma == 0.0 {
+        for (var c = 0u; c < 3u; c++) { density_out[base + c] = density_table[c]; }
+        return;
+    }
     let step = (params.x_max - params.x_min) / f32(n - 1u);
 
     for (var c = 0u; c < 3u; c++) {
@@ -35,7 +40,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t = (x_scaled - params.x_min / params.gamma) / (step / params.gamma);
 
         var result: f32;
-        if n < 2u || !(t > 0.0) {
+        if !(t > 0.0) {
             result = density_table[c];
         } else if t >= f32(n - 1u) {
             result = density_table[(n - 1u) * 3u + c];

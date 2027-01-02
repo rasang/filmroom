@@ -15,7 +15,7 @@ struct Params {
     band_h: u32,   // running image height (this band, halo rows included)
     small_w: u32,  // scattered field width
     small_h: u32,  // scattered field height
-    d: u32,        // downsample factor the field was computed at
+    crop_h: u32,   // logical height, independent of buffer pool capacity
     band_y0: u32,  // global row index of this band's row 0 (halo included)
     p_s: f32,      // scatter mix strength
     inv_d: f32,    // 1.0 / d
@@ -23,6 +23,7 @@ struct Params {
     crop_x: u32,
     crop_y: u32,
     crop_w: u32,
+    sample_rect: vec4<u32>, // inclusive footprint verified for this tile
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -30,7 +31,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> img: array<f32>;
 
 fn sample_small(sx: u32, sy: u32, c: u32) -> f32 {
-    return scattered[((sy - params.crop_y) * params.crop_w + sx - params.crop_x) * 3u + c];
+    return scattered[((sy - params.crop_y) * params.crop_w + (sx - params.crop_x)) * 3u + c];
 }
 
 @compute @workgroup_size(16, 16)
@@ -42,14 +43,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // Global (whole-frame) row of this band pixel.
     let gy = params.band_y0 + y;
-    let max_x = f32(params.small_w - 1u);
-    let max_y = f32(params.small_h - 1u);
-    let fx = clamp((f32(params.band_x0 + x) + 0.5) * params.inv_d - 0.5, 0.0, max_x);
-    let fy = clamp((f32(gy) + 0.5) * params.inv_d - 0.5, 0.0, max_y);
+    // An FMA may round the first sample just below the integer CPU crop
+    // origin. Clamp coordinates before flooring AND before computing weights.
+    if params.crop_w == 0u || params.crop_x >= params.small_w || params.crop_y >= params.small_h { return; }
+    if params.crop_h == 0u || params.crop_h > arrayLength(&scattered) / 3u / params.crop_w { return; }
+    let last_x = params.sample_rect.z;
+    let last_y = params.sample_rect.w;
+    if any(params.sample_rect.xy < vec2<u32>(params.crop_x, params.crop_y)) || any(params.sample_rect.xy > params.sample_rect.zw) { return; }
+    if last_x >= params.small_w || last_y >= params.small_h ||
+        last_x - params.crop_x >= params.crop_w || last_y - params.crop_y >= params.crop_h { return; }
+    let fx = clamp((f32(params.band_x0 + x) + 0.5) * params.inv_d - 0.5, f32(params.sample_rect.x), f32(last_x));
+    let fy = clamp((f32(gy) + 0.5) * params.inv_d - 0.5, f32(params.sample_rect.y), f32(last_y));
     let x0 = u32(floor(fx));
     let y0 = u32(floor(fy));
-    let x1 = min(x0 + 1u, params.small_w - 1u);
-    let y1 = min(y0 + 1u, params.small_h - 1u);
+    let x1 = min(x0 + 1u, last_x);
+    let y1 = min(y0 + 1u, last_y);
     let wx = fx - floor(fx);
     let wy = fy - floor(fy);
 

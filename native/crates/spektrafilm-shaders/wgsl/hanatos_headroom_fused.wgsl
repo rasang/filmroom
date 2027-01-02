@@ -173,7 +173,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
     var rgb = vec3<f32>(lookup.x * b, lookup.y * b, lookup.z * b);
     let original_max = params.original_max;
     let frame_max = constants.w;
-    if params.boost_ev != 0.0 && original_max == 0.0 {
+    if params.boost_ev != 0.0 && original_max <= 0.0 {
         rgb = vec3<f32>(0.0);
     } else if constants.x >= 0.0 {
         rgb = vec3<f32>(

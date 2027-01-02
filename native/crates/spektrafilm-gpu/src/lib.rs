@@ -1083,6 +1083,16 @@ pub struct HighlightBoostGpuParams {
     pub protect_ev: f32,
 }
 
+impl HighlightBoostGpuParams {
+    /// Check after narrowing to f32. Distinct profile endpoints may round to
+    /// the same value, for which WGSL smoothstep has no defined result.
+    pub(crate) fn valid_headroom(&self) -> bool {
+        self.headroom_ev == 0.0 || (self.headroom_ev.is_finite()
+            && self.headroom_from_ev.is_finite() && self.headroom_to_ev.is_finite()
+            && self.headroom_to_ev > self.headroom_from_ev)
+    }
+}
+
 /// DIR couplers parameters for the GPU-resident matmul + diffusion + final
 /// density-curve re-interpolation pass. Mirrors the CPU
 /// `apply_density_correction`.

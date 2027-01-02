@@ -1020,7 +1020,13 @@ mod tail_tests {
                     .validate(&module).unwrap();
                 let storage = module.global_variables.iter().filter(|(_, v)|
                     matches!(v.space, naga::AddressSpace::Storage { .. })).count();
-                assert!(storage <= 8);
+                let limits = super::super::buffer_compute_limits(&wgpu::Limits::default(), true).unwrap();
+                let uniforms = module.global_variables.iter().filter(|(_,v)|
+                    matches!(v.space,naga::AddressSpace::Uniform)).count();
+                assert!(storage <= 8 && storage <= limits.max_storage_buffers_per_shader_stage as usize);
+                assert!(uniforms <= limits.max_uniform_buffers_per_shader_stage as usize);
+                assert!(module.global_variables.iter().all(|(_,v)|v.binding.as_ref().is_none_or(|b|
+                    b.group < limits.max_bind_groups && b.binding < limits.max_bindings_per_bind_group)));
                 assert_eq!(module.entry_points[0].workgroup_size, if grain { [16, 8, 1] } else { [256, 1, 1] });
             }
         }

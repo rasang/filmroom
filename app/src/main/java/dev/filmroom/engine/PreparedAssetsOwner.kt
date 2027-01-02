@@ -13,10 +13,12 @@ internal class PreparedAssetsOwner(
     private val reserve:(Long,()->Unit)->AutoCloseable,
 ) : AutoCloseable {
     private val lock=Any()
-    private data class Owned(val handle:Long,val serial:Long,val lease:AutoCloseable,var zoomOnly:Boolean)
+    private data class Owned(val handle:Long,val serial:Long,val lease:AutoCloseable,var zoomOnly:Boolean,
+        var retiring:Boolean=false)
     private var current:Owned?=null
     private var serial=0L
     private var closed=false
+    private var afterRetirement:(()->Unit)?=null
 
     fun prepare(handle:Long):Boolean=prepare(handle,zoomOnly=false)
 
@@ -35,7 +37,7 @@ internal class PreparedAssetsOwner(
     private fun prepare(handle:Long,zoomOnly:Boolean):Boolean=synchronized(lock) {
         check(!closed){"Prepared asset owner closed"}
         require(handle>0)
-        current?.takeIf{it.handle==handle}?.let {
+        current?.takeIf{it.handle==handle && !it.retiring}?.let {
             // A shared handle must keep ordinary preview/prewarm ownership.
             if(!zoomOnly)it.zoomOnly=false
             return true
@@ -52,13 +54,29 @@ internal class PreparedAssetsOwner(
     }
     private fun retire(token:Long)=synchronized(lock) {if(current?.serial==token)retireLocked()}
     private fun retireLocked() {
-        val previous=current ?: return
-        configureNative(previous.handle,0)
-        current=null
-        previous.lease.close()
+        current?.let { previous->
+            // A failed disable can already have dropped some native assets. Keep
+            // charging the lease, but require a confirmed retirement before reuse.
+            previous.retiring=true
+            configureNative(previous.handle,0)
+            current=null
+            previous.lease.close()
+        }
+        val finish=afterRetirement
+        afterRetirement=null
+        finish?.invoke()
     }
     fun retire()=synchronized(lock){retireLocked()}
-    override fun close()=synchronized(lock){closed=true;retireLocked()}
+    /** The handle is already detached. A later pressure callback can finish
+     * a rejected close without re-entering the engine or its handle lock. */
+    fun closeAfterRetirement(destroy:()->Unit)=synchronized(lock) {
+        if(!closed) {
+            closed=true
+            afterRetirement=destroy
+        }
+        retireLocked()
+    }
+    override fun close()=closeAfterRetirement {}
     companion object {
         const val CALIBRATION_BYTES=8L*1024*1024
         const val BYTES=CALIBRATION_BYTES + 12L*1024*1024 // decoded spectral upsampling table

@@ -11,8 +11,8 @@ enum class NativeEngineCode {
     companion object { fun fromId(id:String)=entries.firstOrNull{it.name==id}?:UNKNOWN }
 }
 enum class NativeEngineStage(val id:String) {
-    VALIDATE_REQUEST("validate_request"), ACQUIRE_HANDLE("acquire_handle"),
-    VALIDATE_PATHS_AND_EXPORT("validate_paths_and_export"), VALIDATE_BUFFERS("validate_buffers"),
+    VALIDATE_REQUEST("validate_request"), ACQUIRE_HANDLE("acquire_handle"), RETIRE_OR_ADMIT("retire_or_admit"),
+    VALIDATE_PATHS_AND_EXPORT("validate_paths_and_export"), VALIDATE_BUFFERS("validate_buffers"), VALIDATE_BITMAPS("validate_bitmaps"),
     RENDER_PIPELINE("render_pipeline"), SCIENTIFIC_PIPELINE("scientific_pipeline"), COMMIT_OUTPUT("commit_output"),
     SETUP("setup"), AUTO_EXPOSURE("auto_exposure"), HIGHLIGHT_BOOST("highlight_boost"),
     CAMERA_BLUR("camera_blur"), SCAN_BLUR("scan_blur"), SCAN_GLARE("scan_glare"),

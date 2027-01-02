@@ -478,6 +478,8 @@ mod gpu {
                 || limits.max_compute_invocations_per_workgroup < 64
                 || limits.max_storage_buffers_per_shader_stage < 4
                 || limits.max_storage_buffer_binding_size < MAX_BATCH_PIXELS as u32 * 12
+                || limits.max_buffer_size < MAX_BATCH_PIXELS as u64 * 12
+                || limits.max_compute_workgroups_per_dimension < (MAX_BATCH_PIXELS as u32 * 3).div_ceil(64)
             {
                 return Err("Adreno compute limits insufficient".into());
             }
@@ -485,13 +487,16 @@ mod gpu {
                 &wgpu::DeviceDescriptor {
                     label: Some("filmroom-adreno-density"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults().using_resolution(limits),
+                    required_limits: spektrafilm_gpu::wgpu_backend::buffer_compute_limits(&limits,false)
+                        .ok_or("Adreno compute limits insufficient")?,
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                 },
                 None,
             ))
             .map_err(|e| e.to_string())?;
             let error = Arc::new(AtomicBool::new(false));
+            let lost = error.clone();
+            device.set_device_lost_callback(move |_,_|lost.store(true,Ordering::Release));
             let flag = error.clone();
             device.on_uncaptured_error(Box::new(move |_| {
                 flag.store(true, Ordering::Relaxed);

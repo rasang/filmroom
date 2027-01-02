@@ -155,7 +155,7 @@ impl FrontKernel {
         hp: &crate::HighlightBoostGpuParams,
         tables: Option<&crate::PreparedGpuTables>,
     ) -> Option<Self> {
-        if cfg!(feature = "resource-audit") || hp.headroom_ev == 0.0 {
+        if cfg!(feature = "resource-audit") || hp.headroom_ev == 0.0 || !hp.valid_headroom() {
             return None;
         }
         let original_max = hp.max_raw_override.filter(|v| v.is_finite() && *v >= 0.0)?;
@@ -573,6 +573,7 @@ pub(super) mod boxes {
         factor: u32,
         method: Method,
     ) -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
+        if matches!(&method, Method::Boosted(hp) if !hp.valid_headroom()) { return None; }
         let cpu_fold = matches!(method, Method::Boosted(_) | Method::Exact | Method::MaxAndExact);
         if !gpu.is_healthy() || factor < 2 || factor > if cpu_fold { 1024 } else { 32 } {
             return None;
@@ -730,10 +731,7 @@ pub(super) mod boxes {
             let _guard = gpu.acquire_dispatch_while(&mut *checkpoint)?;
             if !gpu.is_healthy() { return None; }
             let setup = Instant::now();
-            let mapped = gpu
-                .device
-                .features()
-                .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+            let mapped = gpu.mappable_primary_buffers();
             let plane = |name, size, usage, mapped_at_creation| {
                 gpu.device.census_create_buffer(&wgpu::BufferDescriptor {
                     label: Some(name),

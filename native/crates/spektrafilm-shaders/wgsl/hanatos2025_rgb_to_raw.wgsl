@@ -193,14 +193,15 @@ fn area_mean(@builtin(global_invocation_id) gid: vec3<u32>) {
 // uniform. Its interpolation order matches diffusion_mix_scattered.
 struct FieldParams {
     band_w: u32, band_h: u32, small_w: u32, small_h: u32,
-    d: u32, band_y0: u32, p_s: f32, inv_d: f32,
+    crop_h: u32, band_y0: u32, p_s: f32, inv_d: f32,
     band_x0: u32, crop_x: u32, crop_y: u32, crop_w: u32,
+    sample_rect: vec4<u32>, // inclusive footprint verified for this tile
 }
 @group(0) @binding(4) var<uniform> field: FieldParams;
 @group(0) @binding(5) var<storage, read> scattered: array<f32>;
 
 fn field_rgb(x: u32, y: u32) -> vec3<f32> {
-    let pixel = (y - field.crop_y) * field.crop_w + x - field.crop_x;
+    let pixel = (y - field.crop_y) * field.crop_w + (x - field.crop_x);
     if pixel >= arrayLength(&scattered) / 3u { return vec3<f32>(0.0); }
     let i = pixel * 3u;
     return vec3<f32>(scattered[i], scattered[i + 1u], scattered[i + 2u]);
@@ -212,12 +213,21 @@ fn field_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = gid.y;
     if x >= params.width || y >= params.height { return; }
     let idx = y * params.width + x;
-    let fx = clamp((f32(field.band_x0 + x) + 0.5) * field.inv_d - 0.5, 0.0, f32(field.small_w - 1u));
-    let fy = clamp((f32(field.band_y0 + y) + 0.5) * field.inv_d - 0.5, 0.0, f32(field.small_h - 1u));
+    // An FMA may round the first sample just below the integer CPU crop
+    // origin. Clamp coordinates before flooring AND before computing weights.
+    if field.crop_w == 0u || field.crop_x >= field.small_w || field.crop_y >= field.small_h { return; }
+    if field.crop_h == 0u || field.crop_h > arrayLength(&scattered) / 3u / field.crop_w { return; }
+    let last_x = field.sample_rect.z;
+    let last_y = field.sample_rect.w;
+    if any(field.sample_rect.xy < vec2<u32>(field.crop_x, field.crop_y)) || any(field.sample_rect.xy > field.sample_rect.zw) { return; }
+    if last_x >= field.small_w || last_y >= field.small_h ||
+        last_x - field.crop_x >= field.crop_w || last_y - field.crop_y >= field.crop_h { return; }
+    let fx = clamp((f32(field.band_x0 + x) + 0.5) * field.inv_d - 0.5, f32(field.sample_rect.x), f32(last_x));
+    let fy = clamp((f32(field.band_y0 + y) + 0.5) * field.inv_d - 0.5, f32(field.sample_rect.y), f32(last_y));
     let x0 = u32(floor(fx));
     let y0 = u32(floor(fy));
-    let x1 = min(x0 + 1u, field.small_w - 1u);
-    let y1 = min(y0 + 1u, field.small_h - 1u);
+    let x1 = min(x0 + 1u, last_x);
+    let y1 = min(y0 + 1u, last_y);
     let wx = fx - floor(fx);
     let wy = fy - floor(fy);
     let top = field_rgb(x0, y0) * (1.0 - wx) + field_rgb(x1, y0) * wx;

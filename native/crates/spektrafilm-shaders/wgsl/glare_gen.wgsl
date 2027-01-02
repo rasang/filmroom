@@ -56,7 +56,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let u1 = unit_f32(rng);
     rng = pcg(rng);
     let u2 = unit_f32(rng);
-    let z = sqrt(-2.0 * log(max(u1, 1e-7))) * cos(6.28318530717958647 * u2);
+    let z = sqrt(max(0.0, -2.0 * log(max(u1, 1e-7)))) * cos(6.28318530717958647 * u2);
     let value = exp(params.mu + params.sigma * z);
     glare_buf[idx] = value;
 }

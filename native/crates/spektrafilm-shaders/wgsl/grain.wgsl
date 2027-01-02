@@ -94,7 +94,7 @@ fn next_unit(state: ptr<function, u32>) -> f32 {
 fn standard_normal(state: ptr<function, u32>) -> f32 {
     let u1 = next_unit(state);
     let u2 = next_unit(state);
-    let r = sqrt(-2.0 * log(max(u1, 1e-7)));
+    let r = sqrt(max(0.0, -2.0 * log(max(u1, 1e-7))));
     return r * cos(6.28318530717958647 * u2);
 }
 

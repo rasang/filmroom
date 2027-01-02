@@ -97,9 +97,32 @@ enum class GpuTilePhase(val id:String) {
     companion object { fun fromId(id:String?)=entries.firstOrNull{it.id==id} }
 }
 
+/** Persist only allowlisted families and numeric models, never the driver string. */
+enum class GpuFamily(val id: String, pattern: String) {
+    ADRENO("adreno", """(?:Qualcomm\s+)?Adreno(?:\s*\(TM\))?\s+([1-9][0-9]{2,3})"""),
+    MALI("mali", """(?:Arm\s+)?Mali[- ]?[GT]?([1-9][0-9]{1,3})(?:\s*(?:MP|MC)[0-9]{1,2})?"""),
+    IMMORTALIS("immortalis", """(?:Arm\s+)?Immortalis[- ]G([1-9][0-9]{1,3})(?:\s*MC[0-9]{1,2})?"""),
+    XCLIPSE("xclipse", """(?:Samsung\s+)?Xclipse\s+([1-9][0-9]{2,3})"""),
+    POWERVR("powervr", """PowerVR\s+(?:(?:Rogue\s+)?[A-Z]{0,3}([1-9][0-9]{2,3})|(?:BXM|BXS|BXE)[- ][0-9]{1,2}-[0-9]{1,4})"""),
+    MALEOON("maleoon", """Maleoon\s+([1-9][0-9]{2,3})""");
+
+    private val namePattern = Regex(pattern, RegexOption.IGNORE_CASE)
+    companion object {
+        fun identify(name: String?): Pair<GpuFamily, Int?>? {
+            if (name == null || name.length > 64) return null
+            for (family in entries) {
+                val match = family.namePattern.matchEntire(name) ?: continue
+                // Compound PowerVR IDs are intentionally family-only. Never
+                // substitute a core count (e.g. Mali MC10) for the model.
+                return family to match.groupValues[1].toIntOrNull()
+            }
+            return null
+        }
+    }
+}
+
 object GpuRuntimeInfo {
     private const val MAX_COUNT=1_800_000_000L
-    private val adapterPattern=Regex("(?:Qualcomm\\s+)?Adreno(?:\\s*\\(TM\\))?\\s+([0-9]{3,4})",RegexOption.IGNORE_CASE)
     private val costPattern=Regex("No measured acceleration benefit; CPU fallback \\(CPU [0-9]{1,9}\\.[0-9]{3} ms, GPU [0-9]{1,9}\\.[0-9]{3} ms including transfers\\)")
     private fun strictBoolean(source:JSONObject,key:String)=source.opt(key) as? Boolean
     private fun strictCount(source:JSONObject,key:String):Long? {
@@ -150,7 +173,8 @@ object GpuRuntimeInfo {
         }
         val raw=data.opt("gpuFallbackReason") as? String ?: return null
         val allowed=setOf(GpuReason.GPU_MEMORY_BUDGET_FALLBACK,GpuReason.GPU_BINDING_LIMIT_FALLBACK,
-            GpuReason.GPU_UNAVAILABLE_FALLBACK,GpuReason.GPU_EXECUTION_FALLBACK,GpuReason.UNSUPPORTED_ADAPTER,GpuReason.CPU_CHECKPOINT_RESUME)
+            GpuReason.GPU_UNAVAILABLE_FALLBACK,GpuReason.GPU_EXECUTION_FALLBACK,GpuReason.UNSUPPORTED_ADAPTER,GpuReason.CPU_CHECKPOINT_RESUME,
+            GpuReason.LIMITS_INSUFFICIENT,GpuReason.SELF_TEST_FAILED,GpuReason.TIMEOUT_DEVICE,GpuReason.DEVICE_FAILURE,GpuReason.NO_ADAPTER)
         val reason=allowed.firstOrNull{it.id==raw} ?: return null
         return SafeInfo(gpuRequested=true,gpuActive=false,gpuBackend=GpuBackend.CPU,gpuReason=reason)
     }
@@ -244,8 +268,7 @@ object GpuRuntimeInfo {
             else->null
         }
         val stage=GpuStage.entries.firstOrNull{it.id==gpu.opt("acceleratedStage")}
-        val adapter=(gpu.opt("adapter") as? String)?.takeIf{it.length<=64}
-            ?.let{adapterPattern.matchEntire(it)}?.groupValues?.get(1)?.toIntOrNull()?.takeIf{it in 100..9999}
+        val adapter=GpuFamily.identify(gpu.opt("adapter") as? String)
         // Requested or a discovered adapter alone never means this operation used the GPU.
         val active=when {
             nativeActive==false->false
@@ -259,7 +282,7 @@ object GpuRuntimeInfo {
         val tiles=refined ?: result.optJSONObject("metrics")?.optJSONObject("gpuTiles")
         fun tileDimension(key:String)=tiles?.let{strictCount(it,key)}?.takeIf{it in 1L..40000L}
         return prewarmInfo(result,SafeInfo(durationMs=duration(result),meteredEv=meteredEv,gpuRequested=requested,gpuActive=active,
-            gpuBackend=backend,gpuStage=stage,gpuAdapterModel=adapter,gpuBatches=batches,
+            gpuBackend=backend,gpuStage=stage,gpuFamily=adapter?.first,gpuAdapterModel=adapter?.second,gpuBatches=batches,
             gpuBindGroups=GpuBindGroups.read(gpu),
             gpuExportCounters=GpuExportCounters.read(gpu),
             previewRefined=RefinedPreviewDiagnostics.fromNative(refined),
