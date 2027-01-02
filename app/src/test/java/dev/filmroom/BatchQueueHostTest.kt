@@ -144,36 +144,34 @@ class BatchQueueHostTest {
             .putExtra(ExportQueueActivity.EXTRA_JOB_ID,current.id)
         Robolectric.buildActivity(ExportQueueActivity::class.java,intent).setup().use { controller ->
             val activity = controller.get()
-            val root = activity.window.decorView
+            val root = activity.findViewById<ViewGroup>(android.R.id.content)
+            fun layout() {
+                repeat(2) {
+                    root.measure(View.MeasureSpec.makeMeasureSpec(390, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(850, View.MeasureSpec.EXACTLY))
+                    root.layout(0, 0, 390, 850)
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                }
+            }
             render(activity,listOf(old,done,current,waiting))
+            layout()
             fun view(tag: String) = views(root).single { it.tag == tag }
             val card = view("export-batch:$batchId")
             assertNotNull(view("export-job:${old.id}"))
             val tile = view("batch-tile:${done.id}")
-            assertTrue(tile.isEnabled)
-            assertFalse(view("batch-tile:${waiting.id}").isEnabled)
+            assertEquals(View.VISIBLE, view("batch-cell-live:${done.id}").visibility)
+            assertTrue(views(root).none { it.tag == "batch-cell-live:${waiting.id}" && it.visibility == View.VISIBLE })
             render(activity,listOf(old,done,current.copy(progress=ExportDisplayProgress(3,30,100)),waiting))
+            layout()
             assertSame(card,view("export-batch:$batchId"))
             assertSame(tile,view("batch-tile:${done.id}"))
-            val stack = view("batch-cover-stack:batch:$batchId")
-            val info = view("batch-info:batch:$batchId")
-            val grid = tile.parent as View
-            assertEquals("Cover stack must hide when expanded so first photos are not duplicated", View.GONE, stack.visibility)
-            assertEquals(View.VISIBLE, grid.visibility)
-            assertTrue("Grid must sit before info column when expanded",
-                (grid.parent as ViewGroup).indexOfChild(grid) < (info.parent as ViewGroup).indexOfChild(info))
-            assertEquals(android.widget.LinearLayout.VERTICAL, (grid.parent as android.widget.LinearLayout).orientation)
-            val collapse = views(card).filterIsInstance<Button>().single {
-                it.text.toString() == dev.filmroom.ui.HistoryText.COLLAPSE.text(activity)
-            }
+            val collapse = view("batch-expand:$batchId") as Button
             collapse.performClick()
-            assertFalse(views(card).any { it.tag == "batch-tile:${done.id}" })
-            assertEquals(View.VISIBLE, stack.visibility)
-            assertEquals(View.GONE, grid.visibility)
-            collapse.performClick()
-            assertTrue(view("batch-tile:${done.id}").isEnabled)
-            assertEquals(View.GONE, stack.visibility)
-            assertEquals(View.VISIBLE, grid.visibility)
+            layout()
+            assertFalse(views(root).any { it.tag == "batch-tile:${done.id}" })
+            val expand = view("batch-expand:$batchId") as Button
+            expand.performClick()
+            layout()
+            assertEquals(View.VISIBLE, view("batch-cell-live:${done.id}").visibility)
         }
     }
 }

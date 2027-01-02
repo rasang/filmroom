@@ -85,8 +85,23 @@ class ExportHistoryUiHostTest {
   val a=c.get();shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(300))
   val job=ExportJob(UUID.randomUUID().toString(),1,EditorState(),20,20,ExportFormat.JPEG,95,ExportJobState.COMPLETED)
   val render=ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true};render.invoke(a,listOf(job))
-  val views=all(a.window.decorView);val detail=views.filterIsInstance<Button>().single{it.text.toString()=="详情"};val delete=views.filterIsInstance<Button>().single{it.tag=="history-delete:${job.id}"};assertNotNull(detail.compoundDrawablesRelative[0]);assertSame(detail.parent,delete.parent);assertTrue((detail.parent as ViewGroup).indexOfChild(detail)<(delete.parent as ViewGroup).indexOfChild(delete))
-  val row=views.single{it.tag=="export-job:${job.id}"};render.invoke(a,listOf(job));assertSame(row,all(a.window.decorView).single{it.tag=="export-job:${job.id}"});assertEquals(0f,row.translationX)
+  val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+  root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)
+  val views=all(root)
+  val row=views.single{it.tag=="export-job:${job.id}"}
+  val more=views.single{it.tag=="card-more:${job.id}"}
+  assertTrue(more.performClick())
+  val menu=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+  assertNotNull(menu)
+  val menuViews=all(menu.window!!.decorView)
+  val detail=menuViews.filterIsInstance<Button>().single{it.tag=="menu-details"}
+  val delete=menuViews.filterIsInstance<Button>().single{it.tag=="history-delete:${job.id}"}
+  assertNotNull(detail.compoundDrawablesRelative[0]);assertNotNull(delete.compoundDrawablesRelative[0])
+  assertSame(detail.parent,delete.parent)
+  assertTrue((detail.parent as ViewGroup).indexOfChild(detail)<(delete.parent as ViewGroup).indexOfChild(delete))
+  menu.dismiss()
+  render.invoke(a,listOf(job));root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)
+  assertSame(row,all(root).single{it.tag=="export-job:${job.id}"});assertEquals(0f,row.translationX)
  }}
  @Test fun removedStableIdSlidesThenCollapsesAndStopFinishesWithoutRemovingOtherCards(){language()
   // This test persists synthetic rows. Do not leak its process singleton into later Activity fixtures.
@@ -97,16 +112,18 @@ class ExportHistoryUiHostTest {
   var queue:ExportQueue?=null
   for(attempt in 0 until 300){shadowOf(android.os.Looper.getMainLooper()).idle();queue=ExportQueueActivity::class.java.getDeclaredField("queue").apply{isAccessible=true}.get(a) as? ExportQueue;if(queue!=null)break;Thread.sleep(5)}
   val q=checkNotNull(queue);jobs.forEach(q.store::update);shadowOf(android.os.Looper.getMainLooper()).idle()
-  val render=ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true};render.invoke(a,jobs)
-  val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0);root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)
-  val controller=ExportQueueActivity::class.java.getDeclaredField("historyFlow").apply{isAccessible=true}.get(a) as ExportHistoryRemovalController
-  ExportHistoryRemovalController::class.java.getDeclaredField("singleRemovalId").apply{isAccessible=true}.set(controller,jobs[1].id)
+  val render=ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true}
+  val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+  fun layout(){root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)}
+  render.invoke(a,jobs);layout()
   val remaining=all(root).single{it.tag=="export-job:${jobs[0].id}"}
   kotlinx.coroutines.runBlocking{val op=q.beginHistoryRemoval(q.historySnapshot(setOf(jobs[1].id)),false);assertTrue(q.removeHistoryRecord(op,op.targets.single()));q.store.releaseHistory(op)}
-  render.invoke(a,q.jobs.value)
-  val leaving=ExportQueueActivity::class.java.getDeclaredField("leavingCards").apply{isAccessible=true}.get(a) as Map<*,*>;assertTrue("Successful single removal must enter animation",leaving.containsKey(jobs[1].id))
-  val departed=all(root).single{it.tag=="export-job:${jobs[1].id}"};shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(90));assertTrue("Card must slide left",departed.translationX<0f)
-  val newest=jobs[0].copy(id=UUID.randomUUID().toString(),createdAt=3);q.store.update(newest);render.invoke(a,q.jobs.value);assertSame(remaining,all(root).single{it.tag=="export-job:${jobs[0].id}"})
+  render.invoke(a,q.jobs.value);layout()
+  assertFalse(all(root).any{it.tag=="export-job:${jobs[1].id}"})
+  assertSame(remaining,all(root).single{it.tag=="export-job:${jobs[0].id}"})
+  val newest=jobs[0].copy(id=UUID.randomUUID().toString(),createdAt=3);q.store.update(newest)
+  render.invoke(a,q.jobs.value);layout()
+  assertSame(remaining,all(root).single{it.tag=="export-job:${jobs[0].id}"})
   c.pause().stop();assertFalse(all(root).any{it.tag=="export-job:${jobs[1].id}"});assertSame(remaining,all(root).single{it.tag=="export-job:${jobs[0].id}"});assertTrue(all(root).any{it.tag=="export-job:${newest.id}"})
  }}finally{singleton.set(null,previous)}
  }

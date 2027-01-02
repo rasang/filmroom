@@ -54,35 +54,36 @@ class CompactExportThumbnailHostTest {
      val job=job(ExportJobState.COMPLETED)
      render(activity,job)
      val root=layout(activity,width,780)
+     val preview=root.findViewWithTag<Button>("card-preview:${job.id}")
      val effect=root.findViewWithTag<Button>("history-effects:${job.id}")
+     val more=root.findViewWithTag<View>("card-more:${job.id}")
      val bar=effect.parent as ViewGroup
-     val actions=(0 until bar.childCount).map(bar::getChildAt).filterIsInstance<Button>().filter{it.visibility==View.VISIBLE}
-     assertEquals(4,actions.size)
-     val (open,detail,delete,play)=actions
-     assertSame(effect,play)
-     assertNotNull(detail.compoundDrawablesRelative[0])
-     assertEquals(play.contentDescription,play.tooltipText)
-     for(step in 0..2){
-      val label="$language ${width}dp ×$scale, step $step"
-      assertEquals(label,delete.top,play.top)
-      assertTrue(label,delete.right<=play.left)
-      if(language=="zh" && scale==1f) {
-       assertEquals(listOf("查看照片",if(step==1)"收起" else "详情","删除"),listOf(open,detail,delete).map{it.text.toString()})
-       assertEquals(if(step==1)"收起详情" else "详情",detail.tooltipText.toString())
-       if(width==360) {
-        assertEquals(label,1,actions.map{it.top}.distinct().size)
-        assertTrue(label,actions.all{it.lineCount<=1})
-       }
-      }
-      for(button in actions){
-       assertTrue(label,button.width>=48 && button.height>=48)
-       assertTrue(label,button.left>=bar.paddingLeft && button.right<=bar.width-bar.paddingRight)
-       assertTrue(label,button.bottom<=bar.height)
-       assertFalse(label,button.contentDescription.isNullOrBlank())
+     val actions=(0 until bar.childCount).map(bar::getChildAt).filterIsInstance<Button>().filter{it.isShown}
+     assertEquals(2,actions.size)
+     assertSame(preview,actions[0])
+     assertSame(effect,actions[1])
+     val label="$language ${width}dp ×$scale"
+     assertEquals(label,preview.top,effect.top)
+     assertTrue(label,preview.right<=effect.left)
+     for(button in actions){
+      assertTrue(label,button.width>=48 && button.height>=48)
+      assertTrue(label,button.left>=bar.paddingLeft && button.right<=bar.width-bar.paddingRight)
+      assertTrue(label,button.bottom<=bar.height)
+      assertFalse(label,button.contentDescription.isNullOrBlank())
+      if(width>=360 && scale==1f){
+       assertTrue(label,button.lineCount<=1)
        for(line in 0 until button.lineCount)assertEquals(label,0,button.layout.getEllipsisCount(line))
       }
-      if(step<2){assertTrue(detail.performClick());layout(activity,width,780)}
      }
+     assertFalse(label,more.contentDescription.isNullOrBlank())
+     assertTrue(label,more.performClick())
+     val menu=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+     assertNotNull(label,menu)
+     val menuViews=views(menu.window!!.decorView)
+     val detail=menuViews.filterIsInstance<Button>().single{it.tag=="menu-details"}
+     val delete=menuViews.filterIsInstance<Button>().single{it.tag=="history-delete:${job.id}"}
+     assertTrue(label,(detail.parent as ViewGroup).indexOfChild(detail)<(delete.parent as ViewGroup).indexOfChild(delete))
+     menu.dismiss()
     }
    }
   } finally {setup(360,780,1f)}
@@ -93,14 +94,18 @@ class CompactExportThumbnailHostTest {
     Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
      val j=job(state);render(c.get(),j);val root=layout(c.get(),w,h)
      val card=views(root).single{it.tag=="export-job:${j.id}"} as ViewGroup
-     val image=views(card).filterIsInstance<ExportPreviewView>().single();val frame=image.parent as FrameLayout;val lp=frame.layoutParams as LinearLayout.LayoutParams
-     assertEquals(12,lp.marginStart);assertEquals(12,lp.topMargin);assertTrue(frame.clipToOutline)
-     val horizontal=w>=600 || font<1.5f
-     assertEquals(if(horizontal)0 else 12,lp.marginEnd)
-     if(horizontal){assertEquals(92,frame.width);assertEquals(100,frame.height)}
-     assertTrue("Bottom clearance",card.height-frame.bottom>=12)
-     val info=(frame.parent as ViewGroup).getChildAt(1);assertTrue(info.width>=w-32-104 || !horizontal)
-     views(info).filterIsInstance<Button>().filter{it.visibility==View.VISIBLE}.forEach{assertTrue(it.width>0);assertTrue(it.left>=0);assertTrue(it.right<= (it.parent as View).width)}
+     val inner=card.getChildAt(0) as ViewGroup
+     val image=views(card).filterIsInstance<ExportPreviewView>().single();val frame=image.parent as FrameLayout
+     assertTrue(frame.clipToOutline)
+     assertTrue("Leading inset inside card padding",frame.left>=10)
+     assertTrue("Top inset inside card padding",frame.top>=10)
+     val expectedW=if(w<=361)82 else 92
+     val expectedH=if(w<=361)94 else 100
+     assertEquals(expectedW,frame.width);assertEquals(expectedH,frame.height)
+     assertTrue("Bottom clearance",inner.height-frame.bottom>=10)
+     val info=(frame.parent as ViewGroup).getChildAt(1)
+     assertTrue("Body width preserved (${info.width})",info.width>=140)
+     views(info).filterIsInstance<Button>().filter{it.isShown}.forEach{assertTrue(it.width>0);assertTrue(it.left>=0);assertTrue(it.right<=(it.parent as View).width)}
      if(state==ExportJobState.COMPLETED)capture(root,"${w}x$h-font$font")
     }
    }
@@ -114,23 +119,29 @@ class CompactExportThumbnailHostTest {
     render(a,j);val root=layout(a,320,720)
     val card=views(root).single{it.tag=="export-job:${j.id}"} as ViewGroup
     fun texts()=views(card).filterIsInstance<TextView>()
-    val generic=dev.filmroom.i18n.L10n.text(R.string.queue_metadata_warning)
     val shortWarning=dev.filmroom.i18n.L10n.text(R.string.flow_metadata)
-    fun warning()=texts().single{it.text.toString().contains(generic) || it.text.toString()==shortWarning}
-    val diagnostic=texts().single{it.text.toString().contains(raw)}
-    assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text);assertEquals(View.GONE,diagnostic.visibility)
-    assertTrue(texts().any{it.text.toString()==dev.filmroom.i18n.L10n.text(R.string.text_1bd91a7d0c53) && it.visibility==View.VISIBLE})
-    val frame=views(card).filterIsInstance<ExportPreviewView>().single().parent as View
-    assertTrue(card.height-frame.bottom>=12)
-    render(a,j.copy(completionViewed=true));layout(a,320,720);assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text)
-    views(card).filterIsInstance<Button>().single{it.text=="详情"}.performClick();layout(a,320,720)
-    assertEquals(View.GONE,diagnostic.visibility)
-    views(card).single{it.tag=="history-diagnostics:${j.id}"}.performClick()
-    assertEquals(View.VISIBLE,diagnostic.visibility);assertTrue(diagnostic.text.toString().endsWith(raw));assertEquals(View.VISIBLE,warning().visibility)
-    views(card).filterIsInstance<Button>().single{it.text=="收起"}.performClick();layout(a,320,720);assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text)
-    render(a,j.copy(state=ExportJobState.FAILED,message="codec failure fixture"));layout(a,320,720)
+    fun warning()=texts().single{it.text.toString()==shortWarning}
     assertEquals(View.VISIBLE,warning().visibility)
-    assertTrue(warning().text.contains(dev.filmroom.i18n.L10n.text(R.string.text_6e4445df6957)))
+    assertFalse("Raw metadata diagnostics remain folded off-card",texts().any{it.text.toString().contains(raw)})
+    assertTrue(texts().any{it.text.toString().contains(dev.filmroom.i18n.L10n.text(R.string.text_1bd91a7d0c53)) && it.visibility==View.VISIBLE})
+    val frame=views(card).filterIsInstance<ExportPreviewView>().single().parent as View
+    assertTrue((card.getChildAt(0).height)-frame.bottom>=10)
+    render(a,j.copy(completionViewed=true));layout(a,320,720);assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text)
+    // Open V3 Export Detail Sheet via title tap to inspect folded diagnostics.
+    views(card).single{it.tag=="card-title:${j.id}"}.performClick()
+    val sheet=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+    assertNotNull(sheet)
+    val dialogViews=views(sheet.window!!.decorView)
+    val diagnostic=dialogViews.filterIsInstance<TextView>().single{it.tag=="history-raw:${j.id}"}
+    assertEquals(View.GONE,diagnostic.visibility)
+    dialogViews.single{it.tag=="history-diagnostics:${j.id}"}.performClick()
+    assertEquals(View.VISIBLE,diagnostic.visibility);assertTrue(diagnostic.text.toString().endsWith(raw))
+    sheet.dismiss()
+    assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text)
+    render(a,j.copy(state=ExportJobState.FAILED,message="codec failure fixture"));layout(a,320,720)
+    val status=views(card).filterIsInstance<TextView>().single{it.tag=="card-status:${j.id}"}
+    assertEquals(View.VISIBLE,status.visibility)
+    assertTrue(status.text.contains(dev.filmroom.i18n.L10n.text(R.string.text_6e4445df6957)))
     assertEquals(raw,j.metadataWarning) // Presentation never mutates retained metadata diagnostics.
    }
   }}finally{RuntimeEnvironment.setFontScale(1f)}
@@ -138,18 +149,16 @@ class CompactExportThumbnailHostTest {
  @Test fun runningAndExpandedLayoutsResetCompactInsets(){setup(360,780,1f)
   Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
    val j=job(ExportJobState.COMPLETED);render(c.get(),j);layout(c.get(),360,780)
-   val frame=views(c.get().window.decorView).filterIsInstance<ExportPreviewView>().single().parent as FrameLayout
-   val before=(frame.layoutParams as LinearLayout.LayoutParams);assertEquals(12,before.marginStart)
-   views(c.get().window.decorView).filterIsInstance<Button>().single{it.text=="详情"}.performClick();layout(c.get(),360,780)
-   assertEquals(0,(frame.layoutParams as LinearLayout.LayoutParams).marginStart)
-   views(c.get().window.decorView).filterIsInstance<Button>().single{it.text=="收起"}.performClick();layout(c.get(),360,780)
-   assertEquals(12,(frame.layoutParams as LinearLayout.LayoutParams).marginStart)
-   render(c.get(),j.copy(state=ExportJobState.RUNNING,progress=ExportDisplayProgress(3,1,10)));layout(c.get(),360,780)
-   val lp=frame.layoutParams as LinearLayout.LayoutParams;assertEquals(0,lp.marginStart);assertEquals(0,lp.topMargin);assertEquals(176,frame.height)
-   render(c.get(),j);layout(c.get(),360,780);assertEquals(12,(frame.layoutParams as LinearLayout.LayoutParams).marginStart)
    val card=views(c.get().window.decorView).single{it.tag=="export-job:${j.id}"} as ViewGroup
-   card.layoutDirection=View.LAYOUT_DIRECTION_RTL;layout(c.get(),360,780)
-   assertEquals("Relative inset follows RTL leading edge",12,card.width-frame.right)
+   val inner=card.getChildAt(0) as ViewGroup
+   val frame=views(card).filterIsInstance<ExportPreviewView>().single().parent as FrameLayout
+   assertEquals(10,frame.left);assertEquals(94,frame.height)
+   // V3 keeps compact cover bounds stable across RUNNING and COMPLETED without 176dp height jumps.
+   render(c.get(),j.copy(state=ExportJobState.RUNNING,progress=ExportDisplayProgress(3,1,10)));layout(c.get(),360,780)
+   assertEquals(10,frame.left);assertEquals(94,frame.height)
+   render(c.get(),j);layout(c.get(),360,780);assertEquals(10,frame.left);assertEquals(94,frame.height)
+   inner.layoutDirection=View.LAYOUT_DIRECTION_RTL;layout(c.get(),360,780)
+   assertEquals("Relative inset follows RTL leading edge",10,inner.width-frame.right)
   }
  }
 }

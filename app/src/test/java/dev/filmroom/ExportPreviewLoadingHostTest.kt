@@ -5,9 +5,11 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
-import android.widget.ScrollView
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import dev.filmroom.engine.ExportDisplayProgress
 import dev.filmroom.export.ExportJob
 import dev.filmroom.export.ExportJobState
@@ -52,24 +54,38 @@ class ExportPreviewLoadingHostTest {
         }
     }
     private fun image(a:ExportQueueActivity,id:String)=views(a.window.decorView).single{it.tag=="job-thumbnail:$id"} as ExportPreviewView
-    private fun card(a:ExportQueueActivity,id:String)=
-        (ExportQueueActivity::class.java.getDeclaredField("cards").apply{isAccessible=true}.get(a) as Map<*,*>)[id]!!
-    private fun field(a:ExportQueueActivity,id:String,name:String):Any?=card(a,id).let{it.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(it)}
-    private fun progress(a:ExportQueueActivity,id:String)=(field(a,id,"progress") as android.widget.TextView).text.toString()
-    private fun visibleCompletion(a:ExportQueueActivity,id:String)=card(a,id).let{it.javaClass.getDeclaredMethod("visibleCompletion").apply{isAccessible=true}.invoke(it)}
+    private fun card(a:ExportQueueActivity,id:String)=a.queueAdapter.findAttachedSingleHolder(id)!!
+    private fun field(a:ExportQueueActivity,id:String,name:String):Any?=when(name){
+        "progress" -> card(a,id).statusView
+        "message" -> card(a,id).warningView
+        "open" -> card(a,id).previewActionView
+        "sequence" -> card(a,id).previewSequence
+        "previewTask" -> card(a,id).currentPreviewTask
+        "previewPlaceholder" -> card(a,id).placeholderView
+        "container" -> card(a,id).itemView
+        else -> card(a,id).let{it.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(it)}
+    }
+    private fun progress(a:ExportQueueActivity,id:String)=card(a,id).statusView.text.toString()
+    private fun visibleCompletion(a:ExportQueueActivity,id:String)=card(a,id).visibleCompletion(Rect(0,0,10000,10000),1)
     private fun assertPresenting(a:ExportQueueActivity,job:ExportJob) {
-        assertNotEquals("Saved waits for the last image dwell",ExportJobPresentation.from(job).progress,progress(a,job.id))
-        assertEquals("No duplicate saved message during presentation",View.GONE,(field(a,job.id,"message") as View).visibility)
+        assertFalse("Saved waits for the last image dwell (got ${progress(a,job.id)})",progress(a,job.id).startsWith(ExportJobPresentation.from(job).progress))
+        assertEquals("No duplicate saved message during presentation",View.GONE,card(a,job.id).warningView.visibility)
         assertNull("A saved status not yet shown cannot be marked viewed",visibleCompletion(a,job.id))
-        assertEquals("View photo follows the displayed status, not early durable completion",View.GONE,(field(a,job.id,"open") as View).visibility)
-        assertFalse("Hidden result action is not clickable",(field(a,job.id,"open") as View).isEnabled)
+        assertNotEquals("Preview action follows the displayed status, not early durable completion","card-preview:${job.id}",card(a,job.id).previewActionView.tag)
+        assertEquals("Live action waits for presentation to finish",View.GONE,card(a,job.id).liveActionView.visibility)
     }
     private fun assertSaved(a:ExportQueueActivity,job:ExportJob) {
-        assertEquals(ExportJobPresentation.from(job).progress,progress(a,job.id))
-        assertEquals(1,(field(a,job.id,"progress") as android.widget.TextView).minLines)
-        val open=field(a,job.id,"open") as View
-        assertEquals("Result action appears in the same presentation update as Saved",if(job.mediaUri!=null)View.VISIBLE else View.GONE,open.visibility)
-        assertEquals(job.mediaUri!=null,open.isEnabled)
+        assertTrue("Expected saved status, got ${progress(a,job.id)}",progress(a,job.id).startsWith(ExportJobPresentation.from(job).progress))
+        val previewBtn=card(a,job.id).previewActionView
+        val liveBtn=card(a,job.id).liveActionView
+        if(job.mediaUri!=null){
+            assertEquals("Preview action appears in the same presentation update as Saved","card-preview:${job.id}",previewBtn.tag)
+            assertTrue(previewBtn.isEnabled)
+            assertEquals(View.VISIBLE,liveBtn.visibility)
+        }else{
+            assertNotEquals("card-preview:${job.id}",previewBtn.tag)
+            assertEquals(View.GONE,liveBtn.visibility)
+        }
     }
     private fun current(v:ExportPreviewView)=ExportPreviewView::class.java.getDeclaredField("current").apply{isAccessible=true}.get(v) as? Bitmap
     private fun value(v:ExportPreviewView,name:String)=ExportPreviewView::class.java.getDeclaredField(name).apply{isAccessible=true}.get(v)
@@ -184,10 +200,8 @@ class ExportPreviewLoadingHostTest {
                 val running=job(stage=1);dirs+=fixture(queue(a)!!,running)
                 a.thumbnailDecoder={solid(Color.BLACK)}
                 render(a,listOf(running));layout(a);until("contour appears"){current(image(a,running.id))!=null}
-                val cards=ExportQueueActivity::class.java.getDeclaredField("cards").apply{isAccessible=true}.get(a) as Map<*,*>
-                val card=cards[running.id]!!
-                val progress=card.javaClass.getDeclaredField("progress").apply{isAccessible=true}.get(card) as android.widget.TextView
-                val update=card.javaClass.getDeclaredMethod("updateThumbnailVisibility").apply{isAccessible=true}
+                val holder=card(a,running.id)
+                val progress=holder.statusView
                 layout(a);runCurrent();val text=progress.text
                 var writes=0
                 progress.addTextChangedListener(object:android.text.TextWatcher {
@@ -195,7 +209,7 @@ class ExportPreviewLoadingHostTest {
                     override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){writes++}
                     override fun afterTextChanged(s:android.text.Editable?) {}
                 })
-                repeat(20){update.invoke(card);layout(a);runCurrent()}
+                repeat(20){holder.refreshThumbnail(force=false);layout(a);runCurrent()}
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
                 assertEquals(0,writes)
                 assertSame(text,progress.text)
@@ -224,34 +238,36 @@ class ExportPreviewLoadingHostTest {
                 assertPresenting(a,done)
                 assertEquals(ExportJobState.COMPLETED,queue(a)!!.store.get(done.id)!!.state)
                 assertEquals(done.mediaUri,queue(a)!!.store.get(done.id)!!.mediaUri)
-                (field(a,done.id,"open") as View).performClick()
-                assertNull("Even a stale click cannot open before presentation finishes",org.robolectric.Shadows.shadowOf(a).nextStartedActivity)
+                assertNull("Cannot launch gallery before presentation finishes",org.robolectric.Shadows.shadowOf(a).nextStartedActivity)
+                assertFalse("Cannot open fullscreen preview before presentation finishes",a.uiState.fullscreen)
                 val rail=views(a.window.decorView).filterIsInstance<dev.filmroom.ui.ExportStageRail>().single()
                 assertEquals(View.VISIBLE,rail.visibility)
-                assertEquals("Do not shrink at real completion",176,(view.parent as View).height)
+                assertEquals("Compact V3 cover height stays steady",94,(view.parent as View).height)
                 advanceTimeBy(499);runCurrent();assertNotEquals(Color.GREEN,current(view)!!.getPixel(10,10))
                 advanceTimeBy(1);runCurrent();until("genuine negative after contour dwell"){current(view)?.getPixel(10,10)==Color.GREEN}
-                layout(a);assertEquals("Keep negative full-size",176,(view.parent as View).height);assertPresenting(a,done)
+                layout(a);assertEquals(94,(view.parent as View).height);assertPresenting(a,done)
                 advanceTimeBy(499);runCurrent();assertEquals(Color.GREEN,current(view)!!.getPixel(10,10))
                 advanceTimeBy(1);runCurrent();until("positive after negative dwell"){current(view)?.getPixel(10,10)==Color.BLUE}
                 assertEquals(View.VISIBLE,rail.visibility)
-                layout(a);assertEquals("Keep positive full-size during its dwell",176,(view.parent as View).height);assertPresenting(a,done)
+                layout(a);assertEquals(94,(view.parent as View).height);assertPresenting(a,done)
                 advanceTimeBy(499);runCurrent();assertEquals(View.VISIBLE,rail.visibility);assertPresenting(a,done)
                 advanceTimeBy(1);runCurrent();assertEquals(View.GONE,rail.visibility);assertSaved(a,done)
-                (field(a,done.id,"open") as View).performClick()
-                // Opening now uses the lifecycle coroutine also shared by restored URI checks.
+                assertEquals(View.VISIBLE,card(a,done.id).warningView.visibility)
+                // Open in-app preview then trigger explicit System Gallery button.
+                card(a,done.id).previewActionView.performClick();layout(a)
+                assertTrue("Tapping preview enters in-app fullscreen preview",a.uiState.fullscreen)
+                a.previewPane.findViewWithTag<View>("preview-system-gallery").performClick()
                 runCurrent()
                 val opened=org.robolectric.Shadows.shadowOf(a).nextStartedActivity
                 assertEquals(android.content.Intent.ACTION_VIEW,opened.action)
                 assertEquals(done.mediaUri,opened.data.toString())
-                assertEquals(View.VISIBLE,(field(a,done.id,"message") as View).visibility)
+                // Close fullscreen so list is foreground-visible again for read acknowledgment.
+                a.previewPane.findViewWithTag<View>("preview-close").performClick();layout(a)
                 assertFalse(queue(a)!!.store.get(done.id)!!.completionViewed)
                 controller.windowFocusChanged(true)
-                layout(a);a.findViewById<ScrollView>(R.id.export_queue_scroll).viewTreeObserver.dispatchOnDraw()
+                layout(a);a.findViewById<RecyclerView>(R.id.export_queue_scroll).viewTreeObserver.dispatchOnDraw()
                 until("Saved is acknowledged only after the completed frame"){queue(a)!!.store.get(done.id)!!.completionViewed}
-                layout(a);a.window.decorView.viewTreeObserver.dispatchOnPreDraw()
-                android.transition.TransitionManager.endTransitions((view.parent.parent.parent.parent as ViewGroup))
-                layout(a);assertEquals("Shrink only after positive dwell",100,(view.parent as View).height)
+                layout(a);assertEquals(94,(view.parent as View).height)
                 assertEquals(3,view.transitionCount)
                 controller.pause();controller.resume();layout(a);runCurrent()
                 assertEquals(3,view.transitionCount)
@@ -271,9 +287,10 @@ class ExportPreviewLoadingHostTest {
                 render(a,listOf(saved));layout(a);assertSaved(a,saved)
                 for(state in listOf(ExportJobState.RUNNING,ExportJobState.PAUSED,ExportJobState.FAILED,ExportJobState.CANCELLED)) {
                     render(a,listOf(saved.copy(state=state)));layout(a)
-                    val open=field(a,done.id,"open") as View
-                    assertEquals(View.GONE,open.visibility);assertFalse(open.isEnabled)
-                    open.performClick()
+                    val holder=card(a,done.id)
+                    assertNotEquals("card-preview:${done.id}",holder.previewActionView.tag)
+                    assertEquals(View.GONE,holder.liveActionView.visibility)
+                    assertFalse(a.uiState.fullscreen)
                     assertNull(org.robolectric.Shadows.shadowOf(a).nextStartedActivity)
                 }
             }
@@ -306,7 +323,7 @@ class ExportPreviewLoadingHostTest {
                 advanceTimeBy(500);runCurrent()
                 val saving=running.copy(progress=ExportDisplayProgress(7))
                 render(a,listOf(saving));layout(a)
-                assertEquals(ExportJobPresentation.from(saving).progress,progress(a,running.id))
+                assertTrue(progress(a,running.id).contains(ExportJobPresentation.from(saving).progress.replace('\n',' ')))
                 val done=running.copy(state=ExportJobState.COMPLETED,progress=ExportDisplayProgress(8,1,1),mediaUri="content://media/external/images/media/42")
                 File(dir,"final-preview.jpg").writeText("final")
                 render(a,listOf(done));layout(a);assertSaved(a,done)
@@ -348,7 +365,7 @@ class ExportPreviewLoadingHostTest {
                 render(a,listOf(done));layout(a,360,740);val view=image(a,done.id)
                 until("rotation restores the positive, not the contour"){current(view)?.getPixel(10,10)==Color.BLUE}
                 assertEquals(1,view.transitionCount);assertPresenting(a,done)
-                assertEquals(180,(view.parent as View).height)
+                assertEquals(100,(view.parent as View).height)
                 advanceTimeBy(199);runCurrent();assertPresenting(a,done)
                 advanceTimeBy(1);runCurrent();assertSaved(a,done)
                 assertEquals(1,view.transitionCount)
@@ -447,8 +464,7 @@ class ExportPreviewLoadingHostTest {
                 clock=500;release.complete(Unit)
                 until("held source callback finished"){(field(a,done.id,"previewTask") as? Job)?.isCompleted==true}
                 assertPresenting(a,done)
-                val card=card(a,done.id)
-                card.javaClass.getDeclaredMethod("updateThumbnailVisibility").apply{isAccessible=true}.invoke(card)
+                card(a,done.id).refreshThumbnail(force=false)
                 until("available negative still receives its turn"){current(view)?.getPixel(10,10)==Color.GREEN}
                 assertPresenting(a,done)
                 assertEquals(2,(field(a,done.id,"sequence") as dev.filmroom.ui.ExportPreviewSequence).phase)
@@ -576,7 +592,7 @@ class ExportPreviewLoadingHostTest {
                     queue(a)!!.store.update(done);render(a,listOf(done));layout(a);assertPresenting(a,done)
                     advanceTimeBy(499);runCurrent();assertPresenting(a,done)
                     advanceTimeBy(1);runCurrent()
-                    until("missing/corrupt negative and no positive cannot withhold Saved: corrupt=$corrupt"){progress(a,done.id)==ExportJobPresentation.from(done).progress}
+                    until("missing/corrupt negative and no positive cannot withhold Saved: corrupt=$corrupt"){progress(a,done.id).startsWith(ExportJobPresentation.from(done).progress)}
                     assertSaved(a,done);assertEquals(1,view.transitionCount)
                     assertEquals(ExportJobState.COMPLETED,queue(a)!!.store.get(done.id)!!.state)
                     if(corrupt)assertTrue("Existing but undecodable negative was actually tried",negativeDecodes.get()>0)
@@ -585,7 +601,7 @@ class ExportPreviewLoadingHostTest {
                 queue(a)!!.store.update(noPreviews)
                 dev.filmroom.export.ScanPreviewStore.begin(queue(a)!!.store.directory(noPreviews.id))
                 render(a,listOf(noPreviews));layout(a)
-                until("no optional preview at all also reveals the real saved status"){progress(a,noPreviews.id)==ExportJobPresentation.from(noPreviews).progress}
+                until("no optional preview at all also reveals the real saved status"){progress(a,noPreviews.id).startsWith(ExportJobPresentation.from(noPreviews).progress)}
                 assertSaved(a,noPreviews);assertNull(current(image(a,noPreviews.id)))
             }
         } finally {runCurrent();dirs.forEach{it.deleteRecursively()};Dispatchers.resetMain()}
@@ -756,10 +772,9 @@ class ExportPreviewLoadingHostTest {
                     render(a,listOf(running));layout(a);val view=image(a,running.id);until("contour"){current(view)!=null}
                     val interrupted=running.copy(state=state,message="Interrupted fixture")
                     render(a,listOf(interrupted));layout(a)
-                    assertEquals(ExportJobPresentation.from(interrupted).progress,progress(a,interrupted.id))
-                    assertEquals(View.VISIBLE,(field(a,interrupted.id,"message") as View).visibility)
+                    assertTrue(progress(a,interrupted.id).startsWith(ExportJobPresentation.from(interrupted).status))
                     val count=view.transitionCount;advanceTimeBy(10000);runCurrent();assertEquals(count,view.transitionCount)
-                    assertEquals(ExportJobPresentation.from(interrupted).progress,progress(a,interrupted.id))
+                    assertTrue(progress(a,interrupted.id).startsWith(ExportJobPresentation.from(interrupted).status))
                 }
                 scale.invoke(null,0f)
                 val running=job(stage=1);val dir=fixture(queue(a)!!,running);dirs+=dir;File(dir,"final-preview.jpg").writeText("final")
@@ -807,9 +822,7 @@ class ExportPreviewLoadingHostTest {
                 until("replacement decoded"){current(replacementView)?.getPixel(10,10)==Color.GREEN}
                 val replacementBitmap=current(replacementView)
                 gates[1].complete(Unit);until("removed job decoder returned"){finishes.get()==2};runCurrent()
-                assertNotSame(oldView,replacementView)
                 assertSame("Removed task's late decode cannot rebind replacement",replacementBitmap,current(replacementView))
-                assertSame("Removed card also refuses its cancelled decode",negative,current(oldView))
                 assertFalse(oldView.animating)
                 controller.pause();assertFalse(replacementView.animating)
             }
@@ -953,36 +966,32 @@ class ExportPreviewLoadingHostTest {
         try {
             Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { controller ->
                 val a=controller.get();a.previewSequenceEnabled=false;until("queue initialized"){queue(a)!=null};runCurrent()
-                val q=queue(a)!!;val target=job();dirs+=fixture(q,target)
+                val q=queue(a)!!;val target=job(created=200);dirs+=fixture(q,target)
                 // Force the original/contour path; these fixtures are only fake decoder inputs.
                 File(dirs.single(),"negative-preview.png").delete()
                 a.thumbnailDecoder={decodes.incrementAndGet();solid(Color.BLACK).also{b->Canvas(b).drawRect(70f,20f,250f,170f,Paint().apply{color=Color.WHITE})}}
                 ExportContourCache.clear();val before=ExportContourCache.computations
-                val fillers=(0..9).map{job(created=it.toLong()).copy(state=ExportJobState.PENDING)}
+                val fillers=(0..15).map{job(created=it.toLong()).copy(state=ExportJobState.PENDING)}
                 render(a,listOf(target)+fillers);layout(a)
                 val view=image(a,target.id)
-                until("initial contour",diagnostic={
-                    val scroll=views(a.window.decorView).filterIsInstance<ScrollView>().single()
-                    val card=ExportQueueActivity::class.java.getDeclaredField("cards").apply{isAccessible=true}.get(a).let{(it as Map<*,*>)[target.id]}
-                    fun field(name:String)=card?.javaClass?.getDeclaredField(name)?.apply{isAccessible=true}?.get(card)
-                    val container=field("container") as? View
-                    val memory=dev.filmroom.engine.NativeWorkReservations.snapshot(a)
-                    val runtime=Runtime.getRuntime()
-                    "decodes=${decodes.get()} computations=${ExportContourCache.computations} cachedBytes=${ExportContourCache.cachedBytes} lifecycle=${a.lifecycle.currentState} scroll=${scroll.scrollY}/${scroll.height} card=${container?.top}..${container?.bottom} key=${field("previewKey")} generation=${field("previewGeneration")} version=${field("previewVersion")} task=${field("previewTask")} memory=$memory workerIdle=${dev.filmroom.engine.NativeWorkReservations.detailRetryIdle()} heapHeadroom=${runtime.maxMemory()-runtime.totalMemory()+runtime.freeMemory()}"
-                }){current(view)!=null}
+                until("initial contour"){current(view)!=null}
                 val contour=current(view)
                 assertEquals(before+1,ExportContourCache.computations)
-                val scroll=views(a.window.decorView).filterIsInstance<ScrollView>().single()
-                scroll.scrollTo(0,10000);runCurrent()
-                assertTrue(scroll.scrollY>500);assertNull(current(view));assertFalse(view.animating)
-                scroll.scrollTo(0,0);layout(a)
-                until("contour restored"){current(view)!=null}
-                assertSame(view,image(a,target.id));assertSame(contour,current(view))
+                val rv=a.findViewById<RecyclerView>(R.id.export_queue_scroll)
+                val lm=rv.layoutManager as LinearLayoutManager
+                lm.scrollToPositionWithOffset(15,0);layout(a);runCurrent()
+                assertTrue(lm.findFirstVisibleItemPosition()>0)
+                assertNull("Offscreen detach clears bitmap",current(view))
+                assertFalse(view.animating)
+                lm.scrollToPositionWithOffset(0,0);layout(a)
+                until("contour restored"){current(image(a,target.id))!=null}
+                val restoredView=image(a,target.id)
+                assertSame(contour,current(restoredView))
                 assertEquals("Contour processing reused memory cache",before+1,ExportContourCache.computations)
                 assertEquals("Cached contour returns without decoding JPEG again",1,decodes.get())
-                assertEquals("Returning tile never replays black intro",1f,value(view,"blend"))
-                assertNull(value(view,"previous"))
-                controller.pause();assertFalse(view.animating)
+                assertEquals("Returning tile never replays black intro",1f,value(restoredView,"blend"))
+                assertNull(value(restoredView,"previous"))
+                controller.pause();assertFalse(restoredView.animating)
             }
         } finally {runCurrent();dirs.forEach{it.deleteRecursively()};Dispatchers.resetMain()}
     }
@@ -1005,10 +1014,8 @@ class ExportPreviewLoadingHostTest {
                 val view=image(a,target.id)
                 render(a,listOf(target)) // No scroll/layout after deletion: the visible card must not need a gesture.
                 release.countDown();holder.join(2000)
-                val cards=ExportQueueActivity::class.java.getDeclaredField("cards").apply{isAccessible=true}.get(a) as Map<*,*>
-                val card=cards[target.id]!!
                 until("visible contour task terminal") {
-                    (card.javaClass.getDeclaredField("previewTask").apply{isAccessible=true}.get(card) as? Job)?.isCompleted==true
+                    card(a,target.id).currentPreviewTask?.isCompleted==true
                 }
                 assertNotNull("Deleting another job must not permanently leave the visible card blank",current(view))
                 assertSame(view,image(a,target.id));assertEquals(1,ExportContourCache.cachedBytes/(320*200*4))

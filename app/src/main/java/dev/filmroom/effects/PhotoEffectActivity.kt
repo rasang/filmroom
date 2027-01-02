@@ -565,7 +565,7 @@ class PhotoEffectActivity : ComponentActivity() {
                         }
                     }
                 }else{
-                    val view=EffectPreview(photo.input,photo.output,photo.readout,false,photo.motionFile,photo.composition,photo.correlationId){rendered->
+                    val view=createPreview(photo.input,photo.output,photo.readout,false,photo.motionFile,photo.composition,photo.correlationId){rendered->
                         if(epoch==pageEpoch && incomingPreview===rendered){
                             incomingReady=true
                             if(pageRequested)settlePage(true) else if(draggingPage)applyPageDrag()
@@ -727,7 +727,7 @@ class PhotoEffectActivity : ComponentActivity() {
                     sourceComposition=prepared.composition;cameraReadout=prepared.readout
                     clearPreview();this@PhotoEffectActivity.correlationId=correlationId;currentRecord=prepared.record;result=ownedOutput;source=ownedInput;sourceMotionFile=ownedMotion
                     ownedOutput=null;ownedInput=null;ownedMotion=null
-                    preview=EffectPreview(requireNotNull(source),requireNotNull(result),cameraReadout,autoPlay,sourceMotionFile,sourceComposition,correlationId).also{stage.addView(it,pageLayout(requireNotNull(result)))}
+                    preview=createPreview(requireNotNull(source),requireNotNull(result),cameraReadout,autoPlay,sourceMotionFile,sourceComposition,correlationId).also{stage.addView(it,pageLayout(requireNotNull(result)))}
                     fitPreview();if(!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))preview?.onPause()
                     replayButton.isEnabled=true;livePhotoButton.isEnabled=true;exportButton.isEnabled=true;status.text="";status.visibility=android.view.View.GONE;updatePairControl();preloadAdjacentPhotos()
                     return@launch
@@ -759,7 +759,7 @@ class PhotoEffectActivity : ComponentActivity() {
                 if(kind==EffectKind.OPTICAL_LEAK)withContext(Dispatchers.IO){ownedMotion=EffectMotionInput.prepare(this@PhotoEffectActivity,sourceUri,correlationId){ensureActive()}}
                 ensureActive()
                 clearPreview();this@PhotoEffectActivity.correlationId=correlationId;currentRecord=record;result=output;source=input;sourceMotionFile=ownedMotion;ownedOutput=null;ownedInput=null;ownedMotion=null
-                preview=EffectPreview(input,output,cameraReadout,autoPlay,sourceMotionFile,sourceComposition,correlationId).also{stage.addView(it,pageLayout(output))};fitPreview();if(!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))preview?.onPause()
+                preview=createPreview(input,output,cameraReadout,autoPlay,sourceMotionFile,sourceComposition,correlationId).also{stage.addView(it,pageLayout(output))};fitPreview();if(!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))preview?.onPause()
                 replayButton.isEnabled=true;livePhotoButton.isEnabled=true;exportButton.isEnabled=true;status.text="";status.visibility=android.view.View.GONE;updatePairControl();preloadAdjacentPhotos()
             } finally {
                 ownedMotion?.delete()
@@ -1078,155 +1078,230 @@ class PhotoEffectActivity : ComponentActivity() {
     override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)clearAdjacentPhotos()}
     override fun onPause(){stage.removeCallbacks(removeResult);holdReplay?.cancel();cancelPageTransition();clearAdjacentPhotos();stopPreviewAudio();preview?.reset();preview?.onPause();super.onPause()}
     override fun onDestroy(){pairDialog?.dismiss();leavePrompt?.dismiss();endProgress();clearPreview();stopPreviewAudio();cancelled.set(true);super.onDestroy()}
-    private inner class EffectPreview(private var a:Bitmap,private var b:Bitmap,private var readout:EffectCameraReadout,autoPlay:Boolean,private val motionFile:File?=null,private val composition:EffectSourceComposition?=null,private var diagnosticCorrelationId:Long=correlationId,private val firstFrame:((EffectPreview)->Unit)?=null):GLSurfaceView(this@PhotoEffectActivity),GLSurfaceView.Renderer{
-        private var renderer=EffectGlRenderer(kind,a,b,readout,previewFinder=true)
-        @Volatile private var audioAllowed=autoPlay
-        private var start=0L;private var widthPx=1;private var heightPx=1;@Volatile private var failed=false;private val playback=EffectPreviewPlayback(autoPlay);private var playingSlow=selectedSlow;private var phase="";private var audioRequested=false;private var reportedFrame=false;private var filmSlide=0f;private var filmDirection=0;private var hadSurface=false
-        @Volatile private var frameDrawn=false
-        private val motionLifecycle=EffectMotionLifecycleGate()
-        @Volatile private var motion:EffectMotionPreview?=null
-        @Volatile private var surfaceMotion:EffectSurfaceMotionPreview?=null
-        @Volatile private var motionLog:EffectMotionPreviewLog?=null
-        private var motionAttempted=false
-        private var motionPrimed=false
-        fun useDiagnosticPage(id:Long){diagnosticCorrelationId=id}
-        private var motionFramePrepared=false
-        private var preparedSourceAudio=false
-        private var playingAudioFile=EffectOriginalAudioPreference.source(kind,liveOriginalAudioEnabled,motionFile)
-        private var pendingFirstFrame=false
-        private var pendingFirstPts:Long?=null
-        private var pendingFirstSubmitNs=0L
-        private var motionWaitBegan=0L
-        override fun onPause(){motionLifecycle.pause();disposeMotion(false,Outcome.CANCELLED);super.onPause()}
-        override fun onResume(){motionLifecycle.resume();super.onResume()}
-        private fun disposeMotion(releaseGl:Boolean,outcome:Outcome){
-            val (surface,old,log)=motionLifecycle.take{Triple(surfaceMotion,motion,motionLog).also{surfaceMotion=null;motion=null;motionLog=null}}
-            if(surface!=null)log?.decoder(surface.snapshot())
-            surface?.close(releaseGl);old?.close();log?.end(outcome)
+    private val previewHost = object : EffectPreviewHost {
+        override val context: android.content.Context get() = this@PhotoEffectActivity
+        override val effectKind: EffectKind get() = kind
+        override val isSlowSelected: Boolean get() = selectedSlow
+        override val isOriginalAudioEnabled: Boolean get() = liveOriginalAudioEnabled
+        override val previewAudio: EffectPreviewAudio get() = this@PhotoEffectActivity.previewAudio
+        override val audioEpoch: java.util.concurrent.atomic.AtomicInteger get() = this@PhotoEffectActivity.audioEpoch
+        override val isExportWorking: Boolean get() = working
+        override fun isHostResumed(): Boolean = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+        override fun isPrimaryPreview(view: EffectPreview): Boolean = preview === view
+        override fun isIncomingPreview(view: EffectPreview): Boolean = incomingPreview === view
+        override fun isPagingOrIncoming(): Boolean = pageBusy || incomingId != null
+        override fun runOnMain(action: () -> Unit) { runOnUiThread(action) }
+        override fun stopPreviewAudio() { this@PhotoEffectActivity.stopPreviewAudio() }
+        override fun onCancelPageTransition() { cancelPageTransition() }
+        override fun onPrepareFilmFailed(photo: Bitmap) { if (incomingPhoto?.output === photo) failedPage() }
+        override fun onPreviewRenderError(view: EffectPreview) {
+            if (incomingPreview === view || (preview === view && pageBusy)) { failedPage(); return }
+            if (preview !== view) return
+            stopPreviewAudio()
+            status.visibility = android.view.View.VISIBLE
+            status.text = t("当前设备无法显示此效果", "This device could not display the effect")
+            exportButton.isEnabled = false
+            livePhotoButton.isEnabled = false
+            replayButton.isEnabled = false
         }
-        private fun fallbackMotion(reason:MotionPreviewFallback){
-            surfaceMotion?.let{motionLog?.decoder(it.snapshot());it.close()};surfaceMotion=null
-            if(motionLifecycle.paused)return
-            motionLog?.path(MotionPreviewPath.BETA25_FALLBACK,reason)
-            val fallback=motionFile?.let{EffectMotionPreview(it,composition)}
-            if(!motionLifecycle.publish{motion=fallback})fallback?.close()
+        override fun onRestoreFrameError() {
+            status.visibility = android.view.View.VISIBLE
+            status.text = t("当前设备无法显示此效果", "This device could not display the effect")
+            replayButton.isEnabled = false
+            livePhotoButton.isEnabled = false
+            exportButton.isEnabled = false
         }
-        private fun ensureMotion(){
-            if(motionAttempted||motionLifecycle.paused)return
-            motionAttempted=true
-            val file=motionFile?:return
-            if(!motionLifecycle.publish{motionLog=EffectMotionPreviewLog(correlationId=diagnosticCorrelationId)})return
-            try {val stream=EffectSurfaceMotionPreview(file,composition)
-                if(!motionLifecycle.publish{surfaceMotion=stream}){stream.close();return}
-                motionLog?.path(MotionPreviewPath.SURFACE)
-            }catch(_:Exception){fallbackMotion(MotionPreviewFallback.SURFACE)}catch(_:OutOfMemoryError){fallbackMotion(MotionPreviewFallback.OUT_OF_MEMORY)}
-        }
-        private fun tickMotion(timeMs:Long):Boolean {
-            surfaceMotion?.let{stream ->
-                if(stream.unavailable){val state=stream.snapshot();motionLog?.decoder(state);fallbackMotion(state.failureReason.takeUnless{it==MotionPreviewFallback.NONE}?:MotionPreviewFallback.CODEC)}
-                else {stream.request(timeMs,playingSlow);val began=System.nanoTime()
-                    try {val frame=stream.render(renderer,timeMs,playingSlow)
-                        if(frame!=null){motionLog?.path(MotionPreviewPath.SURFACE,width=stream.sourceWidth,height=stream.sourceHeight,hardware=stream.hardware)
-                            if(!motionFramePrepared)motionLog?.decoder(stream.snapshot())
-                            recordMotionFrame(frame.timestampNs/1000,timeMs,System.nanoTime()-began);return true}
-                        return motionFramePrepared
-                    }catch(_:Exception){fallbackMotion(MotionPreviewFallback.SURFACE)}catch(_:OutOfMemoryError){fallbackMotion(MotionPreviewFallback.OUT_OF_MEMORY)}
-                }
-            }
-            val fallback=motion?:return true
-            fallback.request(timeMs,playingSlow)
-            val frame=fallback.poll()
-            if(frame!=null){val began=System.nanoTime();frame.use{if(!renderer.updateMotionFrame(it)){fallback.close();motion=null;motionLog?.path(MotionPreviewPath.STATIC,MotionPreviewFallback.SURFACE)}};recordMotionFrame(null,timeMs,System.nanoTime()-began);return true}
-            if(fallback.isUnavailable()){fallback.close();motion=null;motionLog?.path(MotionPreviewPath.STATIC,MotionPreviewFallback.CODEC);return true}
-            return motionFramePrepared
-        }
-        private fun recordMotionFrame(ptsUs:Long?,timeMs:Long,cpuNs:Long){
-            if(!motionPrimed){pendingFirstFrame=true;pendingFirstPts=ptsUs;pendingFirstSubmitNs=cpuNs}else motionLog?.frame(ptsUs,timeMs,cpuNs)
-        }
-        init{setEGLContextClientVersion(2);setRenderer(this);renderMode=RENDERMODE_CONTINUOUSLY;if(autoPlay)previewAudio.prepare(kind,selectedSlow,playingAudioFile,diagnosticCorrelationId)}
-        override fun onSurfaceCreated(gl:GL10?,config:EGLConfig?){
-            val recreated=hadSurface;hadSurface=true;disposeMotion(false,Outcome.CANCELLED);motionAttempted=false;motionPrimed=false;motionFramePrepared=false;preparedSourceAudio=false;pendingFirstFrame=false;motionWaitBegan=0;reportedFrame=false;frameDrawn=false;filmSlide=0f;filmDirection=0
-            runCatching{renderer=EffectGlRenderer(kind,a,b,readout,previewFinder=true);failed=false;renderer.initialize();start=SystemClock.elapsedRealtime();playingSlow=selectedSlow;renderMode=RENDERMODE_CONTINUOUSLY}
-                .onFailure{renderError()}
-            if(recreated)runOnUiThread{
-                if(preview===this && (pageBusy||incomingId!=null))cancelPageTransition()
-                else if(incomingPreview===this)cancelPageTransition()
-            }
-        }
-        override fun onSurfaceChanged(gl:GL10?,width:Int,height:Int){widthPx=width;heightPx=height}
-        override fun onDrawFrame(gl:GL10?){if(failed)return;runCatching{
-            val duration=EffectTimeline.durationMs(kind,playingSlow)
-            var elapsed=if(playback.stopped)minOf(2900L,duration)else playback.elapsed(SystemClock.elapsedRealtime(),start,duration)
-            if(!playback.stopped&&!motionLifecycle.paused){
-                ensureMotion()
-                val frameReady=tickMotion(if(motionPrimed)elapsed.coerceIn(0,duration)else 0)
-                motionFramePrepared=motionFramePrepared||frameReady
-                val audioReady=previewAudio.isPrepared(kind,playingSlow,playingAudioFile)
-                var ready=frameReady&&audioReady
-                if(!motionPrimed&&!ready){val now=SystemClock.elapsedRealtime();if(motionWaitBegan==0L)motionWaitBegan=now;start=now
-                    if(now-motionWaitBegan<1500){drawPreparingFrame();return}
-                    if(EffectMotionWarmupPolicy.retryBitmapDecoder(now-motionWaitBegan,motionFramePrepared,surfaceMotion!=null)) {
-                        fallbackMotion(MotionPreviewFallback.TIMEOUT);motionWaitBegan=now
-                        drawPreparingFrame();return
-                    }
-                    if(!motionFramePrepared){surfaceMotion?.let{motionLog?.decoder(it.snapshot());it.close()};surfaceMotion=null;motion?.close();motion=null;motionLog?.path(MotionPreviewPath.STATIC,MotionPreviewFallback.TIMEOUT)}
-                    ready=true
-                }
-                if(!motionPrimed&&ready){motionPrimed=true;preparedSourceAudio=audioReady;motionWaitBegan=0;start=SystemClock.elapsedRealtime();motionLog?.started();if(pendingFirstFrame){motionLog?.frame(pendingFirstPts,0,pendingFirstSubmitNs);pendingFirstFrame=false};elapsed=0}
-            }
-            renderer.draw(widthPx,heightPx,elapsed.coerceIn(0,duration),playingSlow,filmSlide,filmDirection)
-            frameDrawn=true
-            if(!reportedFrame){reportedFrame=true;postOnAnimation{firstFrame?.invoke(this)}}
-            if(!playback.stopped && !audioRequested){
-                audioRequested=true
-                val audioCorrelationId=diagnosticCorrelationId
-                val epoch=audioEpoch.get();val began=start;val slow=playingSlow;val prepared=preparedSourceAudio;val audioFile=playingAudioFile
-                runOnUiThread{
-                    if(audioAllowed && audioEpoch.get()==epoch && preview===this && !working && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
-                        previewAudio.play(kind,slow,began,audioFile,prepared,audioCorrelationId)
-                }
-            }
-            playback.rendered(elapsed,duration)
-            if(playback.stopped){renderMode=RENDERMODE_WHEN_DIRTY;disposeMotion(true,Outcome.SUCCESS)}
-        }.onFailure{renderError()}}
-        /** Freeze the real opening composition while codecs warm up. Never show the final photo.
-         * The three-second clock and sound still start only when primed; export is unaffected. */
-        private fun drawPreparingFrame(){
-            renderer.draw(widthPx,heightPx,0,playingSlow,filmSlide,filmDirection)
-        }
-        fun isFrameReady()=frameDrawn&&!failed
-        fun hasFailed()=failed
-        fun restoreCurrentFrame(){
-            queueEvent{
-                filmSlide=0f;filmDirection=0;playback.stop()
-                if(failed)runCatching{renderer.release();renderer=EffectGlRenderer(kind,a,b,readout,previewFinder=true);renderer.initialize();failed=false}.onFailure{
-                    failed=true
-                    runOnUiThread{
-                        status.visibility=android.view.View.VISIBLE;status.text=t("当前设备无法显示此效果","This device could not display the effect")
-                        replayButton.isEnabled=false;livePhotoButton.isEnabled=false;exportButton.isEnabled=false
-                    }
-                }
-            };requestRender()
-        }
-        fun prepareFilm(photo:Bitmap,onReady:()->Unit){
-            queueEvent{
-                runCatching{renderer.setLightTablePage(photo)}.onSuccess{postOnAnimation{onReady()}}.onFailure{runOnUiThread{if(incomingPhoto?.output===photo)failedPage()}}
-            }
-            requestRender()
-        }
-        fun slideFilm(offset:Float,direction:Int){queueEvent{filmSlide=offset;filmDirection=direction;playback.stop()};requestRender()}
-        fun clearFilmPage(release:(()->Unit)?=null){queueEvent{filmSlide=0f;filmDirection=0;if(!failed)runCatching{renderer.setLightTablePage(null)};release?.invoke()};requestRender()}
-        fun replaceFilm(input:Bitmap,output:Bitmap,camera:EffectCameraReadout,releaseOld:()->Unit){
-            queueEvent{
-                a=input;b=output;readout=camera
-                try{renderer.release();renderer=EffectGlRenderer(kind,a,b,readout,previewFinder=true);renderer.initialize();filmSlide=0f;filmDirection=0;playback.stop()}
-                catch(t:Throwable){renderError()}
-                finally{releaseOld()}
-            }
-            requestRender()
-        }
-        fun replay(){stopPreviewAudio();audioAllowed=true;val slow=selectedSlow;val audioFile=EffectOriginalAudioPreference.source(kind,liveOriginalAudioEnabled,motionFile);previewAudio.prepare(kind,slow,audioFile,diagnosticCorrelationId);queueEvent{playingAudioFile=audioFile;disposeMotion(true,Outcome.CANCELLED);motionAttempted=false;renderer.resetMotionFrame();motionPrimed=false;motionFramePrepared=false;preparedSourceAudio=false;pendingFirstFrame=false;motionWaitBegan=0;audioRequested=false;playingSlow=slow;playback.replay();phase="";start=SystemClock.elapsedRealtime();renderMode=RENDERMODE_CONTINUOUSLY};requestRender()}
-        fun reset(){audioAllowed=false;queueEvent{playback.stop();disposeMotion(true,Outcome.CANCELLED);phase=""};requestRender()}
-        private fun renderError(){if(failed)return;failed=true;runCatching{disposeMotion(true,Outcome.FAILED)};renderMode=RENDERMODE_WHEN_DIRTY;runOnUiThread{if(incomingPreview===this || (preview===this&&pageBusy)){failedPage();return@runOnUiThread};if(preview!==this)return@runOnUiThread;stopPreviewAudio();status.visibility=android.view.View.VISIBLE;status.text=t("当前设备无法显示此效果","This device could not display the effect");exportButton.isEnabled=false;livePhotoButton.isEnabled=false;replayButton.isEnabled=false}}
     }
+
+    private fun createPreview(
+        a: Bitmap,
+        b: Bitmap,
+        readout: EffectCameraReadout,
+        autoPlay: Boolean,
+        motionFile: File? = null,
+        composition: EffectSourceComposition? = null,
+        diagnosticCorrelationId: Long = correlationId,
+        firstFrame: ((EffectPreview) -> Unit)? = null,
+    ) = EffectPreview(previewHost, a, b, readout, autoPlay, motionFile, composition, diagnosticCorrelationId, firstFrame)
+}
+
+internal interface EffectPreviewHost {
+    val context: android.content.Context
+    val effectKind: EffectKind
+    val isSlowSelected: Boolean
+    val isOriginalAudioEnabled: Boolean
+    val previewAudio: EffectPreviewAudio
+    val audioEpoch: java.util.concurrent.atomic.AtomicInteger
+    val isExportWorking: Boolean
+    fun isHostResumed(): Boolean
+    fun isPrimaryPreview(view: EffectPreview): Boolean
+    fun isIncomingPreview(view: EffectPreview): Boolean
+    fun isPagingOrIncoming(): Boolean
+    fun runOnMain(action: () -> Unit)
+    fun stopPreviewAudio()
+    fun onCancelPageTransition()
+    fun onPrepareFilmFailed(photo: Bitmap)
+    fun onPreviewRenderError(view: EffectPreview)
+    fun onRestoreFrameError()
+}
+
+internal class EffectPreview(
+    private val host: EffectPreviewHost,
+    private var a: Bitmap,
+    private var b: Bitmap,
+    private var readout: EffectCameraReadout,
+    autoPlay: Boolean,
+    private val motionFile: File? = null,
+    private val composition: EffectSourceComposition? = null,
+    private var diagnosticCorrelationId: Long = EffectCorrelation.next(),
+    private val firstFrame: ((EffectPreview) -> Unit)? = null,
+) : GLSurfaceView(host.context), GLSurfaceView.Renderer {
+    private val kind: EffectKind = host.effectKind
+    val effectKind: EffectKind get() = kind
+    private var renderer=EffectGlRenderer(kind,a,b,readout,previewFinder=true)
+    @Volatile private var audioAllowed=autoPlay
+    private var start=0L;private var widthPx=1;private var heightPx=1;@Volatile private var failed=false;private val playback=EffectPreviewPlayback(autoPlay);private var playingSlow=host.isSlowSelected;private var phase="";private var audioRequested=false;private var reportedFrame=false;private var filmSlide=0f;private var filmDirection=0;private var hadSurface=false
+    @Volatile private var frameDrawn=false
+    private val motionLifecycle=EffectMotionLifecycleGate()
+    @Volatile private var motion:EffectMotionPreview?=null
+    @Volatile private var surfaceMotion:EffectSurfaceMotionPreview?=null
+    @Volatile private var motionLog:EffectMotionPreviewLog?=null
+    private var motionAttempted=false
+    private var motionPrimed=false
+    fun useDiagnosticPage(id:Long){diagnosticCorrelationId=id}
+    private var motionFramePrepared=false
+    private var preparedSourceAudio=false
+    private var playingAudioFile=EffectOriginalAudioPreference.source(kind,host.isOriginalAudioEnabled,motionFile)
+    private var pendingFirstFrame=false
+    private var pendingFirstPts:Long?=null
+    private var pendingFirstSubmitNs=0L
+    private var motionWaitBegan=0L
+    override fun onPause(){motionLifecycle.pause();disposeMotion(false,Outcome.CANCELLED);super.onPause()}
+    override fun onResume(){motionLifecycle.resume();super.onResume()}
+    private fun disposeMotion(releaseGl:Boolean,outcome:Outcome){
+        val (surface,old,log)=motionLifecycle.take{Triple(surfaceMotion,motion,motionLog).also{surfaceMotion=null;motion=null;motionLog=null}}
+        if(surface!=null)log?.decoder(surface.snapshot())
+        surface?.close(releaseGl);old?.close();log?.end(outcome)
+    }
+    private fun fallbackMotion(reason:MotionPreviewFallback){
+        surfaceMotion?.let{motionLog?.decoder(it.snapshot());it.close()};surfaceMotion=null
+        if(motionLifecycle.paused)return
+        motionLog?.path(MotionPreviewPath.BETA25_FALLBACK,reason)
+        val fallback=motionFile?.let{EffectMotionPreview(it,composition)}
+        if(!motionLifecycle.publish{motion=fallback})fallback?.close()
+    }
+    private fun ensureMotion(){
+        if(motionAttempted||motionLifecycle.paused)return
+        motionAttempted=true
+        val file=motionFile?:return
+        if(!motionLifecycle.publish{motionLog=EffectMotionPreviewLog(correlationId=diagnosticCorrelationId)})return
+        try {val stream=EffectSurfaceMotionPreview(file,composition)
+            if(!motionLifecycle.publish{surfaceMotion=stream}){stream.close();return}
+            motionLog?.path(MotionPreviewPath.SURFACE)
+        }catch(_:Exception){fallbackMotion(MotionPreviewFallback.SURFACE)}catch(_:OutOfMemoryError){fallbackMotion(MotionPreviewFallback.OUT_OF_MEMORY)}
+    }
+    private fun tickMotion(timeMs:Long):Boolean {
+        surfaceMotion?.let{stream ->
+            if(stream.unavailable){val state=stream.snapshot();motionLog?.decoder(state);fallbackMotion(state.failureReason.takeUnless{it==MotionPreviewFallback.NONE}?:MotionPreviewFallback.CODEC)}
+            else {stream.request(timeMs,playingSlow);val began=System.nanoTime()
+                try {val frame=stream.render(renderer,timeMs,playingSlow)
+                    if(frame!=null){motionLog?.path(MotionPreviewPath.SURFACE,width=stream.sourceWidth,height=stream.sourceHeight,hardware=stream.hardware)
+                        if(!motionFramePrepared)motionLog?.decoder(stream.snapshot())
+                        recordMotionFrame(frame.timestampNs/1000,timeMs,System.nanoTime()-began);return true}
+                    return motionFramePrepared
+                }catch(_:Exception){fallbackMotion(MotionPreviewFallback.SURFACE)}catch(_:OutOfMemoryError){fallbackMotion(MotionPreviewFallback.OUT_OF_MEMORY)}
+            }
+        }
+        val fallback=motion?:return true
+        fallback.request(timeMs,playingSlow)
+        val frame=fallback.poll()
+        if(frame!=null){val began=System.nanoTime();frame.use{if(!renderer.updateMotionFrame(it)){fallback.close();motion=null;motionLog?.path(MotionPreviewPath.STATIC,MotionPreviewFallback.SURFACE)}};recordMotionFrame(null,timeMs,System.nanoTime()-began);return true}
+        if(fallback.isUnavailable()){fallback.close();motion=null;motionLog?.path(MotionPreviewPath.STATIC,MotionPreviewFallback.CODEC);return true}
+        return motionFramePrepared
+    }
+    private fun recordMotionFrame(ptsUs:Long?,timeMs:Long,cpuNs:Long){
+        if(!motionPrimed){pendingFirstFrame=true;pendingFirstPts=ptsUs;pendingFirstSubmitNs=cpuNs}else motionLog?.frame(ptsUs,timeMs,cpuNs)
+    }
+    init{setEGLContextClientVersion(2);setRenderer(this);renderMode=RENDERMODE_CONTINUOUSLY;if(autoPlay)host.previewAudio.prepare(kind,host.isSlowSelected,playingAudioFile,diagnosticCorrelationId)}
+    override fun onSurfaceCreated(gl:GL10?,config:EGLConfig?){
+        val recreated=hadSurface;hadSurface=true;disposeMotion(false,Outcome.CANCELLED);motionAttempted=false;motionPrimed=false;motionFramePrepared=false;preparedSourceAudio=false;pendingFirstFrame=false;motionWaitBegan=0;reportedFrame=false;frameDrawn=false;filmSlide=0f;filmDirection=0
+        runCatching{renderer=EffectGlRenderer(kind,a,b,readout,previewFinder=true);failed=false;renderer.initialize();start=SystemClock.elapsedRealtime();playingSlow=host.isSlowSelected;renderMode=RENDERMODE_CONTINUOUSLY}
+            .onFailure{renderError()}
+        if(recreated)host.runOnMain{
+            if(host.isPrimaryPreview(this) && host.isPagingOrIncoming())host.onCancelPageTransition()
+            else if(host.isIncomingPreview(this))host.onCancelPageTransition()
+        }
+    }
+    override fun onSurfaceChanged(gl:GL10?,width:Int,height:Int){widthPx=width;heightPx=height}
+    override fun onDrawFrame(gl:GL10?){if(failed)return;runCatching{
+        val duration=EffectTimeline.durationMs(kind,playingSlow)
+        var elapsed=if(playback.stopped)minOf(2900L,duration)else playback.elapsed(SystemClock.elapsedRealtime(),start,duration)
+        if(!playback.stopped&&!motionLifecycle.paused){
+            ensureMotion()
+            val frameReady=tickMotion(if(motionPrimed)elapsed.coerceIn(0,duration)else 0)
+            motionFramePrepared=motionFramePrepared||frameReady
+            val audioReady=host.previewAudio.isPrepared(kind,playingSlow,playingAudioFile)
+            var ready=frameReady&&audioReady
+            if(!motionPrimed&&!ready){val now=SystemClock.elapsedRealtime();if(motionWaitBegan==0L)motionWaitBegan=now;start=now
+                if(now-motionWaitBegan<1500){drawPreparingFrame();return}
+                if(EffectMotionWarmupPolicy.retryBitmapDecoder(now-motionWaitBegan,motionFramePrepared,surfaceMotion!=null)) {
+                    fallbackMotion(MotionPreviewFallback.TIMEOUT);motionWaitBegan=now
+                    drawPreparingFrame();return
+                }
+                if(!motionFramePrepared){surfaceMotion?.let{motionLog?.decoder(it.snapshot());it.close()};surfaceMotion=null;motion?.close();motion=null;motionLog?.path(MotionPreviewPath.STATIC,MotionPreviewFallback.TIMEOUT)}
+                ready=true
+            }
+            if(!motionPrimed&&ready){motionPrimed=true;preparedSourceAudio=audioReady;motionWaitBegan=0;start=SystemClock.elapsedRealtime();motionLog?.started();if(pendingFirstFrame){motionLog?.frame(pendingFirstPts,0,pendingFirstSubmitNs);pendingFirstFrame=false};elapsed=0}
+        }
+        renderer.draw(widthPx,heightPx,elapsed.coerceIn(0,duration),playingSlow,filmSlide,filmDirection)
+        frameDrawn=true
+        if(!reportedFrame){reportedFrame=true;postOnAnimation{firstFrame?.invoke(this)}}
+        if(!playback.stopped && !audioRequested){
+            audioRequested=true
+            val audioCorrelationId=diagnosticCorrelationId
+            val epoch=host.audioEpoch.get();val began=start;val slow=playingSlow;val prepared=preparedSourceAudio;val audioFile=playingAudioFile
+            host.runOnMain{
+                if(audioAllowed && host.audioEpoch.get()==epoch && host.isPrimaryPreview(this) && !host.isExportWorking && host.isHostResumed())
+                    host.previewAudio.play(kind,slow,began,audioFile,prepared,audioCorrelationId)
+            }
+        }
+        playback.rendered(elapsed,duration)
+        if(playback.stopped){renderMode=RENDERMODE_WHEN_DIRTY;disposeMotion(true,Outcome.SUCCESS)}
+    }.onFailure{renderError()}}
+    /** Freeze the real opening composition while codecs warm up. Never show the final photo.
+     * The three-second clock and sound still start only when primed; export is unaffected. */
+    private fun drawPreparingFrame(){
+        renderer.draw(widthPx,heightPx,0,playingSlow,filmSlide,filmDirection)
+    }
+    fun isFrameReady()=frameDrawn&&!failed
+    fun hasFailed()=failed
+    fun restoreCurrentFrame(){
+        queueEvent{
+            filmSlide=0f;filmDirection=0;playback.stop()
+            if(failed)runCatching{renderer.release();renderer=EffectGlRenderer(kind,a,b,readout,previewFinder=true);renderer.initialize();failed=false}.onFailure{
+                failed=true
+                host.runOnMain{ host.onRestoreFrameError() }
+            }
+        };requestRender()
+    }
+    fun prepareFilm(photo:Bitmap,onReady:()->Unit){
+        queueEvent{
+            runCatching{renderer.setLightTablePage(photo)}.onSuccess{postOnAnimation{onReady()}}.onFailure{host.runOnMain{host.onPrepareFilmFailed(photo)}}
+        }
+        requestRender()
+    }
+    fun slideFilm(offset:Float,direction:Int){queueEvent{filmSlide=offset;filmDirection=direction;playback.stop()};requestRender()}
+    fun clearFilmPage(release:(()->Unit)?=null){queueEvent{filmSlide=0f;filmDirection=0;if(!failed)runCatching{renderer.setLightTablePage(null)};release?.invoke()};requestRender()}
+    fun replaceFilm(input:Bitmap,output:Bitmap,camera:EffectCameraReadout,releaseOld:()->Unit){
+        queueEvent{
+            a=input;b=output;readout=camera
+            try{renderer.release();renderer=EffectGlRenderer(kind,a,b,readout,previewFinder=true);renderer.initialize();filmSlide=0f;filmDirection=0;playback.stop()}
+            catch(t:Throwable){renderError()}
+            finally{releaseOld()}
+        }
+        requestRender()
+    }
+    fun replay(){host.stopPreviewAudio();audioAllowed=true;val slow=host.isSlowSelected;val audioFile=EffectOriginalAudioPreference.source(kind,host.isOriginalAudioEnabled,motionFile);host.previewAudio.prepare(kind,slow,audioFile,diagnosticCorrelationId);queueEvent{playingAudioFile=audioFile;disposeMotion(true,Outcome.CANCELLED);motionAttempted=false;renderer.resetMotionFrame();motionPrimed=false;motionFramePrepared=false;preparedSourceAudio=false;pendingFirstFrame=false;motionWaitBegan=0;audioRequested=false;playingSlow=slow;playback.replay();phase="";start=SystemClock.elapsedRealtime();renderMode=RENDERMODE_CONTINUOUSLY};requestRender()}
+    fun reset(){audioAllowed=false;queueEvent{playback.stop();disposeMotion(true,Outcome.CANCELLED);phase=""};requestRender()}
+    private fun renderError(){if(failed)return;failed=true;runCatching{disposeMotion(true,Outcome.FAILED)};renderMode=RENDERMODE_WHEN_DIRTY;host.runOnMain{host.onPreviewRenderError(this)}}
 }

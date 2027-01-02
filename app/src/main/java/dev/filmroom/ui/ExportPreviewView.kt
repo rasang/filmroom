@@ -34,7 +34,7 @@ internal class ExportPreviewView(context: Context) : View(context) {
 
     fun bindJob(key: String) {
         if (binding == key) return
-        release(); binding = key
+        release(); transitionCount = 0; binding = key
     }
     fun setForeground(value: Boolean) {
         foreground = value

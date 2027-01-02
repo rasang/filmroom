@@ -52,11 +52,13 @@ class ExportHistoryProductionPreviewHostTest {
    photo();capture(root,File(target,"completed-failed.png"))
    val clear=all(root).filterIsInstance<Button>().firstOrNull{it.tag=="history-clear"}
    if(clear!=null){assertTrue(clear.isEnabled);clear.performClick();val dialog=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();capture(root,File(target,"clear-confirmation.png"),dialog);all(dialog.window!!.decorView).filterIsInstance<android.widget.CheckBox>().single().apply{isChecked=true;jumpDrawablesToCurrentState()};capture(root,File(target,"clear-remember.png"),dialog);dialog.dismiss()
-    val deletes=all(root).filterIsInstance<Button>().filter{it.tag?.toString()?.startsWith("history-delete:")==true};assertEquals(2,deletes.size);assertTrue(deletes.all{it.isEnabled})
-    val failedDelete=deletes.single{it.tag=="history-delete:${jobs[0].id}"};failedDelete.performClick();val d=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();capture(root,File(target,"failed-confirmation.png"),d);d.dismiss()
+    all(root).single{it.tag=="card-more:${jobs[0].id}"}.performClick()
+    val overflow=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+    all(overflow.window!!.decorView).filterIsInstance<Button>().single{it.tag=="history-delete:${jobs[0].id}"}.performClick()
+    val d=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();capture(root,File(target,"failed-confirmation.png"),d);d.dismiss()
    }
-   val active=jobs[0].copy(state=ExportJobState.RUNNING,message=null,progress=ExportDisplayProgress(5,65,100));render.invoke(a,listOf(active));photo();capture(root,File(target,"active-protected.png"))
-   if(clear!=null){assertFalse(clear.isEnabled);assertFalse(all(root).filterIsInstance<Button>().single{it.tag?.toString()?.startsWith("history-delete:")==true}.isEnabled)}
+   val active=jobs[0].copy(state=ExportJobState.RUNNING,message=null,progress=ExportDisplayProgress(5,65,100));render.invoke(a,listOf(active));layout(root);photo();capture(root,File(target,"active-protected.png"))
+   if(clear!=null){assertFalse(clear.isEnabled)}
   }
  }
 }

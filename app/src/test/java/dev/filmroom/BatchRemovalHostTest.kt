@@ -103,7 +103,10 @@ class BatchRemovalHostTest {
             Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { controller ->
                 host = controller.get()
                 root = host.window.decorView
-                await("No batch delete action") { root.findViewWithTag<View>(deleteTag)?.isEnabled == true }
+                await("No batch overflow button") {
+                    layoutHost()
+                    root.findViewWithTag<View>("card-more:batch:$batchId")?.isShown == true
+                }
                 test()
                 assertNotNull(store.get(other.id))
                 assertTrue(output(other) in provider.rows)
@@ -117,10 +120,31 @@ class BatchRemovalHostTest {
         }
     }
 
-    private fun open(): AlertDialog {
-        assertTrue(requireNotNull(root.findViewWithTag<View>(deleteTag)).performClick())
+    private fun layoutHost() {
+        val content = host.findViewById<ViewGroup>(android.R.id.content)
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(390, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(850, View.MeasureSpec.EXACTLY),
+        )
+        content.layout(0, 0, 390, 850)
+    }
+
+    private fun openOverflowAndClickDelete(): AlertDialog? {
+        layoutHost()
+        assertTrue(requireNotNull(root.findViewWithTag<View>("card-more:batch:$batchId")).performClick())
         shadowOf(Looper.getMainLooper()).idle()
-        val dialog = requireNotNull(ShadowAlertDialog.getLatestAlertDialog())
+        val menu = requireNotNull(ShadowAlertDialog.getLatestAlertDialog())
+        assertTrue(menu.isShowing)
+        val deleteBtn = requireNotNull(requireNotNull(menu.window).decorView.findViewWithTag<View>(deleteTag))
+        assertTrue(deleteBtn.isEnabled)
+        assertTrue(deleteBtn.performClick())
+        shadowOf(Looper.getMainLooper()).idle()
+        val latest = ShadowAlertDialog.getLatestAlertDialog()
+        return if (latest !== menu && latest?.isShowing == true) latest else null
+    }
+
+    private fun open(): AlertDialog {
+        val dialog = requireNotNull(openOverflowAndClickDelete())
         assertTrue(dialog.isShowing)
         assertTrue(provider.deleted.isEmpty())
         assertTrue(members.all { store.get(it.id) != null && !store.historyReserved(it.id) })
@@ -183,16 +207,14 @@ class BatchRemovalHostTest {
 
     @Test fun changingThePublishedPhotoBeforeTheCardRefreshesCannotDeleteIt() =
         withQueue(RECORDS_AND_PHOTOS, RECORDS_ONLY, listOf(ExportJobState.COMPLETED, ExportJobState.CANCELLED)) {
-            val button = root.findViewWithTag<View>(deleteTag)
-            val before = ShadowAlertDialog.getLatestAlertDialog()
             // Model the last displayed frame while a newer store emission is outstanding.
             val displayed = store.jobs.value
             store.update(members.last().copy(state = ExportJobState.COMPLETED,
                 retainedBatchInput = false, completionViewed = true))
             ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java)
                 .apply { isAccessible = true }.invoke(host,displayed)
-            assertTrue(button.performClick())
-            assertSame(before,ShadowAlertDialog.getLatestAlertDialog())
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull("Protected batch must not open confirmation dialog", openOverflowAndClickDelete())
             assertTrue(provider.deleted.isEmpty())
             assertTrue(members.all { store.get(it.id) != null && output(it) in provider.rows })
         }

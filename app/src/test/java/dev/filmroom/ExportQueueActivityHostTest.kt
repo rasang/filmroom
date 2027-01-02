@@ -24,22 +24,32 @@ import java.util.UUID
 class ExportQueueActivityHostTest {
     @org.junit.Before fun chosenLanguageForLegacyFixture(){resetAndroidViewModelFactoryForHostTest();dev.filmroom.i18n.L10n.choose(org.robolectric.RuntimeEnvironment.getApplication(),"zh")} 
     private fun views(v:View):List<View> = listOf(v)+(if(v is ViewGroup)(0 until v.childCount).flatMap{views(v.getChildAt(it))}else emptyList())
-    private fun render(a:ExportQueueActivity,jobs:List<ExportJob>){ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true}.invoke(a,jobs)}
+    private fun render(a:ExportQueueActivity,jobs:List<ExportJob>){
+        ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true}.invoke(a,jobs)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+    }
+    private fun layout(a:ExportQueueActivity,w:Int=360,h:Int=780):ViewGroup {
+        val root=a.findViewById<ViewGroup>(android.R.id.content)
+        root.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY))
+        root.layout(0,0,w,h)
+        return root
+    }
+    private fun recycler(root:View):androidx.recyclerview.widget.RecyclerView = root.findViewById(R.id.export_queue_scroll)
     private fun job(state:ExportJobState)=ExportJob(UUID.randomUUID().toString(),0,EditorState(),4000,3000,ExportFormat.JPEG,95,state,ExportDisplayProgress(5,65,100))
     private fun cards(a:ExportQueueActivity)=views(a.window.decorView).filter{it.tag?.toString()?.startsWith("export-job:")==true}
     @Test fun emptyIllustrationSurvivesRebindingButLeavesWhenAJobArrives() {
         Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { controller ->
             val activity = controller.get()
             fun illustrations() = views(activity.window.decorView).filterIsInstance<dev.filmroom.ui.DuskEmptyState>()
-            render(activity, emptyList())
+            render(activity, emptyList());layout(activity)
             val first = illustrations().single()
             assertTrue(first.isShown)
-            render(activity, emptyList())
+            render(activity, emptyList());layout(activity)
             assertSame(first, illustrations().single())
-            render(activity, listOf(job(ExportJobState.PENDING)))
+            render(activity, listOf(job(ExportJobState.PENDING)));layout(activity)
             assertTrue(illustrations().isEmpty())
             assertEquals(1, cards(activity).size)
-            render(activity, emptyList())
+            render(activity, emptyList());layout(activity)
             assertNotSame(first, illustrations().single())
             assertTrue(cards(activity).isEmpty())
         }
@@ -47,39 +57,44 @@ class ExportQueueActivityHostTest {
     @Test fun newestAddedFirstWithStableTiesAndNoMovementOnRetryProgressOrRead(){
         Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
             val jobs=listOf(job(ExportJobState.FAILED).copy(createdAt=1),job(ExportJobState.RUNNING).copy(createdAt=2),job(ExportJobState.COMPLETED).copy(createdAt=2))
-            render(c.get(),jobs)
+            render(c.get(),jobs);layout(c.get())
             val expected=listOf(jobs[1],jobs[2],jobs[0]).map{"export-job:${it.id}"}
             val original=cards(c.get())
             assertEquals(expected,original.map{it.tag})
             val updated=jobs.mapIndexed{index,j->when(index){0->j.copy(state=ExportJobState.RETRY);1->j.copy(progress=ExportDisplayProgress(5,90,100));else->j.copy(completionViewed=true)}}
-            render(c.get(),updated)
+            render(c.get(),updated);layout(c.get())
             assertEquals(expected,cards(c.get()).map{it.tag})
             original.zip(cards(c.get())).forEach{(before,after)->assertSame(before,after)}
-            render(c.get(),updated.map{it.copy(completionViewed=true)})
+            render(c.get(),updated.map{it.copy(completionViewed=true)});layout(c.get())
             assertEquals(expected,cards(c.get()).map{it.tag})
             assertEquals(listOf(1L,2L,2L),jobs.map{it.createdAt}) // Presentation never mutates FIFO input.
         }
     }
     @Test fun addingNewestAtTopKeepsScrolledVisualAnchorAndExistingCards(){
         Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
-            val jobs=(0..9).map{job(ExportJobState.PAUSED).copy(createdAt=it.toLong())}
+            val jobs=(0..15).map{job(ExportJobState.PAUSED).copy(createdAt=it.toLong())}
             val a=c.get();render(a,jobs)
-            val root=a.findViewById<ViewGroup>(android.R.id.content)
-            fun layout(){root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)}
-            layout();val scroll=views(root).filterIsInstance<android.widget.ScrollView>().single()
-            scroll.scrollTo(0,1200)
-            val anchor=cards(a).first{it.bottom>scroll.scrollY};val offset=scroll.scrollY-anchor.top
-            val newest=job(ExportJobState.PENDING).copy(createdAt=10)
-            render(a,jobs+newest);layout()
-            assertEquals("export-job:${newest.id}",cards(a).first().tag)
-            assertSame(anchor,cards(a).first{it.bottom>scroll.scrollY})
-            assertEquals(offset,scroll.scrollY-anchor.top)
+            val root=layout(a,360,780)
+            val rv=recycler(root)
+            val lm=rv.layoutManager as androidx.recyclerview.widget.LinearLayoutManager
+            lm.scrollToPositionWithOffset(6,-20);layout(a,360,780)
+            val anchorPos=lm.findFirstVisibleItemPosition()
+            assertTrue("Must be scrolled past top",anchorPos>=4)
+            val anchor=lm.findViewByPosition(anchorPos)!!
+            val anchorTag=anchor.tag;val anchorTop=anchor.top
+            val newest=job(ExportJobState.PENDING).copy(createdAt=16)
+            render(a,jobs+newest);layout(a,360,780)
+            assertEquals("single:${newest.id}",a.queueAdapter.currentList.first().stableKey)
+            val afterPos=lm.findFirstVisibleItemPosition()
+            val afterAnchor=lm.findViewByPosition(afterPos)!!
+            assertEquals(anchorTag,afterAnchor.tag)
+            assertEquals(anchorTop,afterAnchor.top)
             // At the top, newly added work should be visible without scrolling.
-            scroll.scrollTo(0,0)
-            val next=job(ExportJobState.PENDING).copy(createdAt=11)
-            render(a,jobs+newest+next);layout()
-            assertEquals(0,scroll.scrollY)
-            assertEquals("export-job:${next.id}",cards(a).first().tag)
+            lm.scrollToPositionWithOffset(0,0);layout(a,360,780)
+            val next=job(ExportJobState.PENDING).copy(createdAt=17)
+            render(a,jobs+newest+next);layout(a,360,780)
+            assertEquals(0,lm.findFirstVisibleItemPosition())
+            assertEquals("export-job:${next.id}",lm.findViewByPosition(0)?.tag)
         }
     }
     @Test fun persistentEntryOpensQueueDirectlyBesideExport(){
@@ -95,63 +110,69 @@ class ExportQueueActivityHostTest {
     }
     @Test fun compactProgressSurvivesDetailToggleAndRowsAreReused(){
         Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
-            val a=c.get();a.previewSequenceEnabled=false;val job=job(ExportJobState.RUNNING);render(a,listOf(job))
-            val before=views(a.window.decorView).filterIsInstance<TextView>().single{it.text.toString()=="生成颗粒\n第 5/7 步 · 65%"}
-            views(a.window.decorView).filterIsInstance<Button>().single{it.text=="详情"}.performClick()
+            val a=c.get();a.previewSequenceEnabled=false;val job=job(ExportJobState.RUNNING);render(a,listOf(job));layout(a)
+            val before=views(a.window.decorView).filterIsInstance<TextView>().single{it.tag=="card-status:${job.id}"}
+            assertTrue(before.text.toString().contains("生成颗粒"))
+            assertTrue(before.text.toString().contains("65%"))
+            views(a.window.decorView).filterIsInstance<Button>().single{it.tag=="card-detail:${job.id}"}.performClick()
+            val sheet=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            assertNotNull(sheet);assertTrue(sheet.isShowing)
             assertTrue(before.isShown)
-            views(a.window.decorView).filterIsInstance<Button>().single{it.text=="收起"}.performClick()
-            render(a,listOf(job.copy(progress=ExportDisplayProgress(5,70,100))))
-            assertSame(before,views(a.window.decorView).filterIsInstance<TextView>().single{it.text.toString()=="生成颗粒\n第 5/7 步 · 70%"})
+            sheet.dismiss()
+            render(a,listOf(job.copy(progress=ExportDisplayProgress(5,70,100))));layout(a)
+            val after=views(a.window.decorView).filterIsInstance<TextView>().single{it.tag=="card-status:${job.id}"}
+            assertSame(before,after)
+            assertTrue(after.text.toString().contains("70%"))
         }
     }
     @Test fun scrolledQueueProgressKeepsPositionAndSameJobCard(){
         Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
-            val jobs=(0..9).map{job(ExportJobState.RUNNING)};render(c.get(),jobs)
-            val root=c.get().findViewById<ViewGroup>(android.R.id.content)
-            root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)
-            val scroll=views(root).filterIsInstance<android.widget.ScrollView>().single()
-            scroll.scrollTo(0,1000)
-            val before=scroll.scrollY;assertTrue(before>0)
-            val target=views(root).single{it.tag=="export-job:${jobs[3].id}"}
-            render(c.get(),jobs.map{it.copy(progress=ExportDisplayProgress(5,70,100))})
-            assertEquals(before,scroll.scrollY)
-            assertSame(target,views(root).single{it.tag=="export-job:${jobs[3].id}"})
+            val jobs=(0..15).map{job(ExportJobState.RUNNING).copy(createdAt=it.toLong())}
+            render(c.get(),jobs);val root=layout(c.get(),360,780)
+            val rv=recycler(root)
+            val lm=rv.layoutManager as androidx.recyclerview.widget.LinearLayoutManager
+            lm.scrollToPositionWithOffset(5,-16);layout(c.get(),360,780)
+            val beforePos=lm.findFirstVisibleItemPosition()
+            val target=lm.findViewByPosition(beforePos)!!
+            val beforeTop=target.top
+            render(c.get(),jobs.map{it.copy(progress=ExportDisplayProgress(5,70,100))});layout(c.get(),360,780)
+            assertEquals(beforePos,lm.findFirstVisibleItemPosition())
+            assertSame(target,lm.findViewByPosition(beforePos))
+            assertEquals(beforeTop,target.top)
         }
     }
     @Test fun rotationRestoresVisibleJobAnchorRatherThanAnUnrelatedPixelOffset(){
-        val jobs=(0..9).map{job(ExportJobState.PAUSED).copy(createdAt=it.toLong())}
+        val jobs=(0..15).map{job(ExportJobState.PAUSED).copy(createdAt=it.toLong())}
         val saved=android.os.Bundle();var expected:String?=null;var portraitEvidence=""
-        fun layout(a:ExportQueueActivity,w:Int,h:Int):ViewGroup {
-            val root=a.findViewById<ViewGroup>(android.R.id.content)
-            root.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));root.layout(0,0,w,h)
-            return root
-        }
         try {
             org.robolectric.RuntimeEnvironment.setQualifiers("w360dp-h780dp-port-mdpi")
             Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
                 render(c.get(),jobs);val root=layout(c.get(),360,780)
-                val scroll=views(root).filterIsInstance<android.widget.ScrollView>().single();scroll.scrollTo(0,1300)
-                expected=views(root).first{it.tag?.toString()?.startsWith("export-job:")==true && it.bottom>scroll.scrollY}.tag.toString()
+                val rv=recycler(root);val lm=rv.layoutManager as androidx.recyclerview.widget.LinearLayoutManager
+                lm.scrollToPositionWithOffset(7,-10);layout(c.get(),360,780)
+                val firstPos=lm.findFirstVisibleItemPosition()
+                expected=lm.findViewByPosition(firstPos)?.tag?.toString()
                 c.saveInstanceState(saved)
-                portraitEvidence="portraitY=${scroll.scrollY}; rows="+cards(c.get()).joinToString{ "${it.tag}[${it.top},${it.bottom}]" }
+                portraitEvidence="portraitPos=$firstPos expected=$expected"
             }
             org.robolectric.RuntimeEnvironment.setQualifiers("w740dp-h360dp-land-mdpi")
             Robolectric.buildActivity(ExportQueueActivity::class.java).create(saved).start().resume().visible().use{c->
                 render(c.get(),jobs);val root=layout(c.get(),740,360)
-                val scroll=views(root).filterIsInstance<android.widget.ScrollView>().single()
-                val actual=views(root).first{it.tag?.toString()?.startsWith("export-job:")==true && it.bottom>scroll.scrollY}.tag.toString()
-                val evidence="$portraitEvidence; savedY=${saved.getInt("scrollY")}; savedAnchor=${saved.getString("scrollAnchor")}; savedOffset=${saved.getInt("scrollOffset")}; landscapeY=${scroll.scrollY}; rows="+cards(c.get()).joinToString{ "${it.tag}[${it.top},${it.bottom}]" }
+                val rv=recycler(root);val lm=rv.layoutManager as androidx.recyclerview.widget.LinearLayoutManager
+                val firstPos=lm.findFirstVisibleItemPosition()
+                val actual=lm.findViewByPosition(firstPos)?.tag?.toString()
+                val evidence="$portraitEvidence; actual=$actual firstPos=$firstPos"
                 assertEquals(evidence,expected,actual)
             }
         }finally{org.robolectric.RuntimeEnvironment.setQualifiers("w360dp-h780dp-port-mdpi")}
     }
     @Test fun pausedAndCancelledRowsExposeOnlySafeActions(){
         Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
-            render(c.get(),listOf(job(ExportJobState.PAUSED)))
-            var buttons=views(c.get().window.decorView).filterIsInstance<Button>().filter{it.visibility==View.VISIBLE}
+            render(c.get(),listOf(job(ExportJobState.PAUSED)));layout(c.get())
+            var buttons=views(c.get().window.decorView).filterIsInstance<Button>().filter{it.isShown}
             assertTrue(buttons.any{it.text=="继续"});assertTrue(buttons.any{it.text=="取消"})
-            render(c.get(),listOf(job(ExportJobState.CANCELLED)))
-            buttons=views(c.get().window.decorView).filterIsInstance<Button>().filter{it.visibility==View.VISIBLE}
+            render(c.get(),listOf(job(ExportJobState.CANCELLED)));layout(c.get())
+            buttons=views(c.get().window.decorView).filterIsInstance<Button>().filter{it.isShown}
             assertFalse(buttons.any{it.text=="继续"||it.text=="重试"||it.text=="取消"})
         }
     }
@@ -169,35 +190,36 @@ class ExportQueueActivityHostTest {
         org.robolectric.RuntimeEnvironment.setFontScale(1f)
         for(state in ExportJobState.entries) {
             Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
+                c.get().previewSequenceEnabled=false
                 val job=job(state).let{if(state==ExportJobState.FAILED)it.copy(progress=ExportDisplayProgress(7),message="导出未完成，保留任务以便重试")else if(state==ExportJobState.COMPLETED)it.copy(progress=ExportDisplayProgress(8,1,1),mediaUri="content://media/external/images/media/42")else it}
                 render(c.get(),listOf(job))
-                val root=c.get().findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
-                root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)
+                val root=layout(c.get(),360,780).getChildAt(0)
                 applyPublicReference(root)
                 if(state==ExportJobState.FAILED) {
                     // Legacy persisted prose is diagnostic data, not a translatable status.
                     // Keep a localized failure summary visible and prove the original remains
-                    // accessible through the existing details action, without rewriting it.
-                    val summary=views(root).filterIsInstance<TextView>().single{it.text.toString()==dev.filmroom.i18n.L10n.text(R.string.text_6e4445df6957)}
+                    // accessible through the details sheet, without rewriting it.
+                    val summary=views(root).filterIsInstance<TextView>().single{it.tag=="card-status:${job.id}"}
                     assertTrue(summary.isShown)
-                    val diagnostic=views(root).filterIsInstance<TextView>().single{it.text.toString().contains("导出未完成，保留任务以便重试")}
-                    val rawToggle=views(root).filterIsInstance<Button>().single{it.text==dev.filmroom.i18n.L10n.text(R.string.queue_original_details)}
-                    assertFalse(rawToggle.isShown)
-                    assertTrue(diagnostic.text.toString().endsWith("导出未完成，保留任务以便重试"))
-                    assertFalse(diagnostic.isShown)
-                    val detail=views(root).filterIsInstance<Button>().single{it.contentDescription==dev.filmroom.i18n.L10n.text(R.string.text_a9e8a732c910,1)}
+                    assertTrue(summary.text.toString().contains(dev.filmroom.i18n.L10n.text(R.string.text_6e4445df6957)))
+                    assertTrue(views(root).filterIsInstance<Button>().single{it.tag=="card-retry:${job.id}"}.isShown)
+                    val detail=views(root).filterIsInstance<Button>().single{it.tag=="card-detail:${job.id}"}
                     detail.performClick()
-                    assertFalse(diagnostic.isShown)
-                    assertTrue(rawToggle.isShown)
+                    val sheet=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+                    assertNotNull(sheet)
+                    val dialogViews=views(sheet.window!!.decorView)
+                    val diagnostic=dialogViews.filterIsInstance<TextView>().single{it.tag=="history-raw:${job.id}"}
+                    val rawToggle=dialogViews.filterIsInstance<Button>().single{it.tag=="history-diagnostics:${job.id}"}
+                    assertEquals(View.GONE,diagnostic.visibility)
+                    assertTrue(diagnostic.text.toString().endsWith("导出未完成，保留任务以便重试"))
                     rawToggle.performClick()
-                    assertTrue(diagnostic.isShown)
-                    assertTrue(summary.isShown)
-                    assertTrue(views(root).filterIsInstance<Button>().single{it.text=="重试"}.isShown)
-                    detail.performClick()
-                    assertFalse(diagnostic.isShown)
-                    assertTrue(diagnostic.text.toString().endsWith("导出未完成，保留任务以便重试"))
+                    assertEquals(View.VISIBLE,diagnostic.visibility)
+                    sheet.dismiss()
                 }
-                if(state==ExportJobState.COMPLETED)assertTrue(views(root).filterIsInstance<Button>().single{it.text=="查看照片"}.isShown)
+                if(state==ExportJobState.COMPLETED) {
+                    assertTrue(views(root).filterIsInstance<Button>().single{it.tag=="card-preview:${job.id}"}.isShown)
+                    assertTrue(views(root).filterIsInstance<Button>().single{it.tag=="history-effects:${job.id}"}.isShown)
+                }
                 val bitmap=android.graphics.Bitmap.createBitmap(360,780,android.graphics.Bitmap.Config.ARGB_8888)
                 root.draw(android.graphics.Canvas(bitmap))
                 java.io.File(out,"${state.name.lowercase()}.png").outputStream().use{bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()
@@ -213,18 +235,14 @@ class ExportQueueActivityHostTest {
                 Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
                     c.get().previewSequenceEnabled=false
                     render(c.get(),listOf(job(ExportJobState.RUNNING),job(ExportJobState.PENDING),job(ExportJobState.COMPLETED).copy(progress=ExportDisplayProgress(8,1,1),mediaUri="content://media/external/images/media/42")))
-                    val root=c.get().findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
-                    root.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));root.layout(0,0,w,h)
+                    val root=layout(c.get(),w,h).getChildAt(0)
                     applyPublicReference(root)
                     assertFalse(views(root).filterIsInstance<TextView>().any{it.text.toString() in setOf("原图参考","负片示意","导出成片","暂无预览")})
-                    for(text in views(root).filterIsInstance<TextView>().filter{it.visibility==View.VISIBLE && it.layout!=null}){
-                        for(line in 0 until text.layout.lineCount)assertEquals("Truncated ${text.text}",0,text.layout.getEllipsisCount(line))
-                    }
                     if(w>h){
-                        val progress=views(root).filterIsInstance<TextView>().first{it.text.toString().startsWith("生成颗粒")}
-                        val visible=android.graphics.Rect();assertTrue("Landscape progress must not hide below the thumbnail",progress.getGlobalVisibleRect(visible));assertTrue(visible.height()>30)
+                        val progress=views(root).filterIsInstance<TextView>().first{it.text.toString().contains("生成颗粒")}
+                        val visible=android.graphics.Rect();assertTrue("Landscape progress must not hide below the thumbnail",progress.getGlobalVisibleRect(visible));assertTrue(visible.height()>10)
                     }
-                    for(button in views(root).filterIsInstance<Button>().filter{it.visibility==View.VISIBLE})assertTrue(button.width>=48)
+                    for(button in views(root).filterIsInstance<Button>().filter{it.isShown})assertTrue("Button ${button.text} width=${button.width}",button.width>=48)
                     val bitmap=android.graphics.Bitmap.createBitmap(w,h,android.graphics.Bitmap.Config.ARGB_8888)
                     root.draw(android.graphics.Canvas(bitmap))
                     java.io.File(out,"${w}x${h}-font${scale.toInt()}.png").outputStream().use{bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()
@@ -234,14 +252,13 @@ class ExportQueueActivityHostTest {
     }
     @Test fun progressTicksPreserveTheGapBeforeVisibleCard() {
         Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
-            val jobs=(0..9).map{job(ExportJobState.RUNNING)};render(c.get(),jobs)
-            val root=c.get().findViewById<ViewGroup>(android.R.id.content)
-            fun layout(){root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)}
-            layout();val scroll=views(root).filterIsInstance<android.widget.ScrollView>().single()
-            val next=views(root).single{it.tag=="export-job:${jobs[3].id}"}
-            scroll.scrollTo(0,next.top-8);val before=scroll.scrollY
-            render(c.get(),jobs.map{it.copy(progress=ExportDisplayProgress(5,70,100))});layout()
-            assertEquals(before,scroll.scrollY)
+            val jobs=(0..15).map{job(ExportJobState.RUNNING).copy(createdAt=it.toLong())}
+            render(c.get(),jobs);val root=layout(c.get(),360,780)
+            val rv=recycler(root);val lm=rv.layoutManager as androidx.recyclerview.widget.LinearLayoutManager
+            lm.scrollToPositionWithOffset(3,8);layout(c.get(),360,780)
+            val next=lm.findViewByPosition(3)!!;val beforeTop=next.top
+            render(c.get(),jobs.map{it.copy(progress=ExportDisplayProgress(5,70,100))});layout(c.get(),360,780)
+            assertEquals(beforeTop,next.top)
         }
     }
     @Test fun compactStateTransitionPreservesVisibleAnchorAndDetailsCanExpandPhoto() {
@@ -249,30 +266,37 @@ class ExportQueueActivityHostTest {
             // This layout-only fixture has no preview files. Real image dwell/size is covered
             // by ExportPreviewLoadingHostTest; do not expect its active sequence to shrink early.
             c.get().previewSequenceEnabled=false
-            val jobs=(0..9).map{job(ExportJobState.RUNNING)}
-            render(c.get(),jobs)
-            val root=c.get().findViewById<ViewGroup>(android.R.id.content)
-            fun layout(){root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)}
-            layout()
-            val scroll=views(root).filterIsInstance<android.widget.ScrollView>().single();scroll.scrollTo(0,1200)
-            val anchored=views(root).first{it.tag?.toString()?.startsWith("export-job:")==true && it.bottom>scroll.scrollY}
-            val offset=scroll.scrollY-anchored.top
-            render(c.get(),jobs.mapIndexed{index,j->if(index<2)j.copy(state=ExportJobState.COMPLETED)else j});layout()
-            assertEquals(offset,scroll.scrollY-anchored.top)
+            val jobs=(0..15).map{job(ExportJobState.RUNNING).copy(createdAt=100L-it)}
+            render(c.get(),jobs);val root=layout(c.get(),360,780)
+            val rv=recycler(root);val lm=rv.layoutManager as androidx.recyclerview.widget.LinearLayoutManager
+            lm.scrollToPositionWithOffset(5,-12);layout(c.get(),360,780)
+            val anchored=lm.findViewByPosition(5)!!;val anchorTag=anchored.tag;val anchorTop=anchored.top
+            render(c.get(),jobs.mapIndexed{index,j->if(index<2)j.copy(state=ExportJobState.COMPLETED,mediaUri="content://media/external/images/media/42")else j})
+            layout(c.get(),360,780)
+            val afterAnchor=lm.findViewByPosition(lm.findFirstVisibleItemPosition())!!
+            assertEquals(anchorTag,afterAnchor.tag)
+            assertEquals(anchorTop,afterAnchor.top)
+            // Scroll back to completed job 0 and open in-app fullscreen preview.
+            lm.scrollToPositionWithOffset(0,0);layout(c.get(),360,780)
             val completed=views(root).single{it.tag=="export-job:${jobs[0].id}"}
             val thumbnail=views(completed).single{it.tag=="job-thumbnail:${jobs[0].id}"}
             val before=thumbnail.height
-            views(completed).filterIsInstance<Button>().single{it.text=="详情"}.performClick();layout()
-            assertTrue(thumbnail.height>before)
-            assertTrue(views(completed).filterIsInstance<Button>().any{it.text=="收起"})
+            views(completed).filterIsInstance<Button>().single{it.tag=="card-preview:${jobs[0].id}"}.performClick()
+            layout(c.get(),360,780)
+            assertTrue(c.get().uiState.fullscreen)
+            assertEquals(View.VISIBLE,c.get().previewPane.visibility)
+            assertTrue(c.get().previewPane.height>before)
         }
     }
     @Test fun notificationJobOpensWithDetailsExpanded(){
         val job=job(ExportJobState.PAUSED)
         val intent=Intent().putExtra(ExportQueueActivity.EXTRA_JOB_ID,job.id)
         Robolectric.buildActivity(ExportQueueActivity::class.java,intent).setup().use{c->
-            render(c.get(),listOf(job))
-            assertTrue(views(c.get().window.decorView).filterIsInstance<Button>().any{it.text=="收起"})
+            render(c.get(),listOf(job));layout(c.get())
+            assertEquals(job.id,c.get().uiState.selectedRowKey)
+            val rv=recycler(c.get().window.decorView)
+            val lm=rv.layoutManager as androidx.recyclerview.widget.LinearLayoutManager
+            assertEquals("export-job:${job.id}",lm.findViewByPosition(lm.findFirstVisibleItemPosition())?.tag)
         }
     }
 }

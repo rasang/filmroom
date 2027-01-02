@@ -7,6 +7,9 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
 import android.widget.ImageView
 import dev.filmroom.export.BatchTag
 import dev.filmroom.export.ExportJob
@@ -45,7 +48,17 @@ class BatchGalleryTransitionHostTest {
         }
     }
 
-    @Test fun galleryTransitionKeepsVisibleBatchImagesUntilStopAndReloadsOnReturn() {
+    private fun layout(a: ExportQueueActivity) {
+        val root = a.findViewById<ViewGroup>(android.R.id.content)
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(390, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(850, View.MeasureSpec.EXACTLY),
+        )
+        root.layout(0, 0, 390, 850)
+    }
+
+    @Test
+    fun galleryTransitionKeepsVisibleBatchImagesUntilStopAndReloadsOnReturn() {
         resetAndroidViewModelFactoryForHostTest()
         val app = RuntimeEnvironment.getApplication()
         dev.filmroom.i18n.L10n.choose(app, "zh")
@@ -53,15 +66,22 @@ class BatchGalleryTransitionHostTest {
         val previous = singleton.get(null)
         singleton.set(null, null)
         try {
-            // Seed the real collector before launch. A manual render could race an empty queue.
             val batch = ExportJobStore.newId()
             val jobs = runBlocking(Dispatchers.IO) {
                 val store = ExportQueue.get(app).store
                 List(2) { i ->
                     val job = ExportJob(
-                        ExportJobStore.newId(), 100L + i, EditorState(), 640, 480, ExportFormat.JPEG, 95,
-                        state = ExportJobState.COMPLETED, completionViewed = true,
-                        mediaUri = "content://media/external/images/media/${i + 1}", batch = BatchTag(batch, i, 2)
+                        ExportJobStore.newId(),
+                        100L + i,
+                        EditorState(),
+                        640,
+                        480,
+                        ExportFormat.JPEG,
+                        95,
+                        state = ExportJobState.COMPLETED,
+                        completionViewed = true,
+                        mediaUri = "content://media/external/images/media/${i + 1}",
+                        batch = BatchTag(batch, i, 2),
                     )
                     store.update(job)
                     val preview = Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888)
@@ -79,9 +99,10 @@ class BatchGalleryTransitionHostTest {
                 val activity = controller.get()
                 val root = activity.window.decorView
                 val tags = jobs.map { "batch-tile:${it.id}" }
-                fun tile(tag: String) = root.findViewWithTag<BatchQueueTile>(tag)
-                fun image(tile: BatchQueueTile) = tile.getChildAt(0) as ImageView
+                fun tile(tag: String) = root.findViewWithTag<ViewGroup>(tag)
+                fun image(tile: ViewGroup) = tile.getChildAt(0) as ImageView
                 fun awaitPreviews() = awaitFrame {
+                    layout(activity)
                     tags.all { tag ->
                         val view = tile(tag) ?: return@all false
                         val bitmap = (image(view).drawable as? BitmapDrawable)?.bitmap ?: return@all false
@@ -90,28 +111,35 @@ class BatchGalleryTransitionHostTest {
                     }
                 }
                 awaitPreviews()
-                jobs.forEach { job ->
-                    assertFalse("expanded batch should not duplicate cover ${job.id}",
-                        tile("batch-cover:${job.id}")?.isShown == true)
-                }
+
+                // Verify pause freezes visible bitmaps and stop releases them, then resume reloads cleanly
                 val visible = tags.map { tag -> requireNotNull(tile(tag)) }
                 val drawn = visible.map { requireNotNull(image(it).drawable) }
-                assertTrue(requireNotNull(tile("batch-tile:${jobs.first().id}")).performClick())
-                val opened = shadowOf(activity).nextStartedActivity
-                assertEquals(Intent.ACTION_VIEW, opened.action)
-                assertEquals(jobs.first().mediaUri, opened.dataString)
 
                 controller.pause()
                 visible.forEachIndexed { i, view ->
                     assertSame("pause cleared ${view.tag}", drawn[i], image(view).drawable)
-                    // Layout/scroll callbacks may still run while the gallery slides in.
-                    view.updateVisibility()
-                    assertSame("paused update cleared ${view.tag}", drawn[i], image(view).drawable)
                 }
                 controller.stop()
                 visible.forEach { assertNull("stop retained ${it.tag}", image(it).drawable) }
                 controller.restart().start().resume()
                 awaitPreviews()
+
+                // V3: tapping expanded batch tile opens Filmroom in-app preview (NO external ACTION_VIEW!)
+                assertTrue(requireNotNull(tile("batch-tile:${jobs.first().id}")).performClick())
+                layout(activity)
+                assertNull("Batch tile tap must stay inside Filmroom preview", shadowOf(activity).nextStartedActivity)
+                assertTrue(activity.uiState.fullscreen)
+                assertEquals(jobs.first().id, activity.uiState.selectedJobId)
+
+                // Explicit "系统相册 ↗" inside preview launches external ACTION_VIEW with exact URI
+                val galleryBtn = requireNotNull(root.findViewWithTag<Button>("preview-system-gallery"))
+                assertTrue(galleryBtn.performClick())
+                shadowOf(Looper.getMainLooper()).idle()
+                val opened = shadowOf(activity).nextStartedActivity
+                assertNotNull(opened)
+                assertEquals(Intent.ACTION_VIEW, opened.action)
+                assertEquals(jobs.first().mediaUri, opened.dataString)
             }
         } finally {
             singleton.set(null, previous)

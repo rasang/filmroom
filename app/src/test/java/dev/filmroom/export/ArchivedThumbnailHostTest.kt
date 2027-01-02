@@ -34,18 +34,24 @@ class ArchivedThumbnailHostTest {
                     mediaUri="content://media/external/images/media/999",outputName="missing.jpg")
                 queue.store.mergeBackupHistory(ExportHistoryBackup.exportRows(listOf(source)))
                 fun layout(){a.findViewById<ViewGroup>(android.R.id.content).let { root->root.measure(View.MeasureSpec.makeMeasureSpec(400,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(900,View.MeasureSpec.EXACTLY));root.layout(0,0,400,900)}}
-                fun cards()=ExportQueueActivity::class.java.getDeclaredField("cards").apply{isAccessible=true}.get(a) as Map<*,*>
-                fun field(name:String):Any?=cards()[source.id]?.let{it.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(it)}
+                fun holder()=a.queueAdapter.findAttachedSingleHolder(source.id)
                 fun until(condition:()->Boolean){repeat(300){shadowOf(android.os.Looper.getMainLooper()).idle();layout();if(condition())return;Thread.sleep(10)};error("timed out")}
-                until{field("archivedUnavailable")==true}
-                val message=field("message") as android.widget.TextView
+                until{holder()?.isArchivedUnavailable==true}
+                val message=holder()!!.warningView
                 assertTrue(message.text.isNotEmpty());val expected=message.text.toString()
                 ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true}.invoke(a,queue.store.jobs.value)
+                layout()
                 assertEquals(expected,message.text.toString());assertEquals(View.VISIBLE,message.visibility)
-                (field("open") as View).performClick();(field("open") as View).performClick()
-                until{field("archivedOpenPending")==false}
+                // Open in-app preview then double-tap explicit system gallery action.
+                holder()!!.previewActionView.performClick();layout()
+                val sysGallery=a.previewPane.findViewWithTag<View>("preview-system-gallery")
+                assertNotNull(sysGallery)
+                sysGallery.performClick();sysGallery.performClick()
+                until{!a.isArchivedOpenPending(source.id)}
                 assertNull(shadowOf(a).nextStartedActivity)
                 assertEquals(0,queue.store.jobs.value.count{it.canRetry})
+                // Close fullscreen back to list before relink/resume.
+                a.previewPane.findViewWithTag<View>("preview-close").performClick();layout()
                 val provider=object:android.content.ContentProvider() {
                     override fun onCreate()=true
                     override fun query(uri:android.net.Uri,p:Array<out String>?,s:String?,args:Array<out String>?,sort:String?)=
@@ -62,19 +68,21 @@ class ArchivedThumbnailHostTest {
                 org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()?.cancel()
                 a.savedThumbnailDecoder={Bitmap.createBitmap(32,24,Bitmap.Config.ARGB_8888)}
                 host.pause().resume()
-                until{field("archivedUnavailable")==false && (field("previewPlaceholder") as? View)?.visibility==View.GONE}
-                (field("open") as View).performClick();(field("open") as View).performClick()
-                until{field("archivedOpenPending")==false}
+                until{holder()?.isArchivedUnavailable==false && holder()?.placeholderView?.visibility==View.GONE}
+                holder()!!.previewActionView.performClick();layout()
+                val galleryAfter=a.previewPane.findViewWithTag<View>("preview-system-gallery")
+                galleryAfter.performClick();galleryAfter.performClick()
+                until{!a.isArchivedOpenPending(source.id)}
                 assertEquals(android.net.Uri.parse(source.mediaUri),shadowOf(a).nextStartedActivity.data)
                 assertNull(shadowOf(a).nextStartedActivity)
                 // Even when that inspection finished before the next tap,
                 // a second launch in the same gesture must be suppressed.
-                (field("open") as View).performClick()
-                until{field("archivedOpenPending")==false}
+                galleryAfter.performClick()
+                until{!a.isArchivedOpenPending(source.id)}
                 assertNull(shadowOf(a).nextStartedActivity)
                 host.pause().resume()
-                (field("open") as View).performClick()
-                until{field("archivedOpenPending")==false}
+                galleryAfter.performClick()
+                until{!a.isArchivedOpenPending(source.id)}
                 assertEquals(android.net.Uri.parse(source.mediaUri),shadowOf(a).nextStartedActivity.data)
                 assertNull(shadowOf(a).nextStartedActivity)
             }

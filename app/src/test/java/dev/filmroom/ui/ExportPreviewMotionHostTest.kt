@@ -139,13 +139,16 @@ class ExportPreviewMotionHostTest {
             ExportJobState.PENDING,dev.filmroom.engine.ExportDisplayProgress(1))
         fun render(a:dev.filmroom.ExportQueueActivity,j:dev.filmroom.export.ExportJob){
             dev.filmroom.ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true}.invoke(a,listOf(j))
+            val root=a.findViewById<android.view.ViewGroup>(android.R.id.content)
+            root.measure(android.view.View.MeasureSpec.makeMeasureSpec(360,android.view.View.MeasureSpec.EXACTLY),android.view.View.MeasureSpec.makeMeasureSpec(780,android.view.View.MeasureSpec.EXACTLY))
+            root.layout(0,0,360,780)
         }
-        fun card(a:dev.filmroom.ExportQueueActivity):Any=(dev.filmroom.ExportQueueActivity::class.java.getDeclaredField("cards").apply{isAccessible=true}.get(a) as Map<*,*>)[id]!!
+        fun card(a:dev.filmroom.ExportQueueActivity)=a.queueAdapter.findAttachedSingleHolder(id)!!
         fun intro(c:Any)=c.javaClass.getDeclaredField("introPending").apply{isAccessible=true}.getBoolean(c)
         org.robolectric.Robolectric.buildActivity(dev.filmroom.ExportQueueActivity::class.java).setup().use { controller ->
             val a=controller.get();render(a,pending);assertFalse(intro(card(a)))
             render(a,pending.copy(state=ExportJobState.RUNNING));assertTrue(intro(card(a)))
-            val c=card(a);val v=c.javaClass.getDeclaredField("image").apply{isAccessible=true}.get(c) as ExportPreviewView
+            val c=card(a);val v=c.previewViewRef
             v.setForeground(true);v.show(bitmap(Color.WHITE),"test");v.setBreathing(true)
             controller.pause();assertFalse(v.animating)
         }
