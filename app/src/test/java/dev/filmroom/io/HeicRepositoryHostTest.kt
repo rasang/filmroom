@@ -49,6 +49,28 @@ class HeicRepositoryHostTest {
         val repo=PhotoRepository(app,PhotoCodecs(app.cacheDir),HeicImport(memory,backend))
         return repo to uri
     }
+    @Test fun verifiedHeicSessionRebuildsMissingAndTruncatedSpoolsWithoutOverwritingTheOldFile()=runBlocking {
+        for (missing in listOf(true,false)) {
+            val backend=Backend();val(repo,uri)=setup(backend)
+            val loaded=repo.import(uri)
+            val source=loaded.source
+            val old=checkNotNull(source.linearFile)
+            val baseline=old.readBytes()
+            val keys=mapOf("source" to source.cacheKey,"rawSource" to old.name)
+            val snapshot=dev.filmroom.BatchSessionStore.Snapshot(keys,source.cacheKey,"test")
+            try {
+                if (missing) assertTrue(old.delete()) else old.writeBytes(byteArrayOf(1,2,3))
+                val restored=repo.reopenSession(snapshot,snapshot.photos.single(),128)
+                try {
+                    assertEquals(2,backend.calls)
+                    assertTrue(source.localFile.isFile)
+                    assertNotEquals(old,restored.source.linearFile)
+                    assertArrayEquals(baseline,requireNotNull(restored.source.linearFile).readBytes())
+                    if (missing) assertFalse(old.exists()) else assertArrayEquals(byteArrayOf(1,2,3),old.readBytes())
+                } finally {restored.preview.recycle();repo.discard(restored.source)}
+            } finally {loaded.preview.recycle();repo.discard(source)}
+        }
+    }
     @Test fun sourceColorMustBeSrgbBeforeRequestingSrgbOutput(){
         HeicColorPolicy.requireSource(android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB))
         for(color in listOf(null,

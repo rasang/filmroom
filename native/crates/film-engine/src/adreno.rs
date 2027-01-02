@@ -21,6 +21,24 @@ pub const MAX_KNOTS: usize = 4096;
 pub const ABS_TOLERANCE: f64 = 2e-5;
 pub const REL_TOLERANCE: f64 = 2e-5;
 pub const SHADER: &str = include_str!("shaders/adreno_density.wgsl");
+/// Successful export passes, in execution order. Worker time can overlap
+/// GPU work. Queue wait is part of write wait, not an additional stall.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WritePassStats {
+    pub phase: &'static str,
+    pub mapped: bool,
+    pub plan_bytes: u64,
+    pub writer_bytes: u64,
+    pub extra_bytes: u64,
+    pub peak_bytes: u64,
+    pub stalls: u64,
+    pub queue_wait_ms: f64,
+    pub upload_wait_ms: f64,
+    pub write_worker_ms: f64,
+    pub drain_ms: f64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuDiagnostics {
@@ -38,6 +56,8 @@ pub struct GpuDiagnostics {
     /// primary mappings, deferred outputs, and writer queue capacity stalls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export_counters: Option<[u64; 10]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub write_passes: Vec<WritePassStats>,
     pub cpu_fallbacks: u64,
     pub reason: String,
     pub startup_self_test_passed: bool,
@@ -70,6 +90,7 @@ impl AdrenoDensityBackend {
             gpu_batches: 0,
             bind_groups: None,
             export_counters: None,
+            write_passes: Vec::new(),
             cpu_fallbacks: 0,
             reason: if enabled {
                 "GPU unavailable on this build/device"

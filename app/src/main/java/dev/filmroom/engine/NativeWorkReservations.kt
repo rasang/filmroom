@@ -39,12 +39,16 @@ object NativeWorkReservations {
     internal suspend fun awaitIdle()=limiter.awaitIdle()
     internal fun originalPatchBudget(memory:NativeMemorySnapshot)=limiter.originalPatchBudget(memory)
     internal fun canKeepInputsForDetail(memory:NativeMemorySnapshot)=limiter.canKeepInputsForDetail(memory)
-    internal fun stagedZoomBudgetMiB(memory:NativeMemorySnapshot,requested:Int)=limiter.stagedZoomBudgetMiB(memory,requested)
+    internal fun stagedZoomBudgetMiB(memory:NativeMemorySnapshot,requested:Int,compact:Boolean=false,pinnedBytes:Long=0L)=limiter.stagedZoomBudgetMiB(memory,requested,compact,pinnedBytes)
+    internal fun zoomSample(memory:NativeMemorySnapshot,budget:Int)=limiter.zoomSample(memory,budget)
     internal fun originalPatchBudgetForOpen(memory:NativeMemorySnapshot,owner:OriginalReuseOwner)=
         limiter.originalPatchBudgetForOpen(memory,owner)
     suspend fun <T:Any> tryRunIdle(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPreempt:()->Unit,
         minimumSpareBytes:Long=0L,busyAsFailure:Boolean=false,work:suspend ()->T):T? =
-        limiter.tryRunIdle(estimatedBytes,memory(),onPreempt,minimumSpareBytes,busyAsFailure,work)
+        limiter.tryRunIdle(estimatedBytes,memory(),onPreempt,minimumSpareBytes,busyAsFailure,work=work)
+    internal suspend fun <T:Any> tryRunZoom(bytes:Long,memory:NativeMemorySnapshot,onPreempt:()->Unit,
+        spare:Long,input:ZoomInputHandoff?,work:suspend ()->T):T?=
+        limiter.tryRunIdle(bytes,memory,onPreempt,spare,busyAsFailure=true,input=input,work=work)
     val unavailableMemory=NativeMemorySnapshot(0,0,true)
     fun snapshot(context:Context):NativeMemorySnapshot {
         val manager=context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -75,6 +79,15 @@ object NativeWorkReservations {
         val edge=NativeMemoryPolicy.QUICK_PREVIEW_EDGE
         return previewEstimate(edge,edge)+PreviewStageCacheOwner.candidateBytes(edge,edge)+SAFETY_BYTES
     }
+}
+
+/** Only a 2K/3K linear, unframed source can transfer its exact pre-paid
+ * external buffer out of an active zoom plan. This ticket never authorizes
+ * another frame, a speculative read, a composite or a larger allocation. */
+internal class ZoomInputHandoff(val pixelBytes:Long) {
+    internal var reserve:((Long,NativeMemorySnapshot,()->Unit)->AutoCloseable)?=null
+    internal fun retain(bytes:Long,memory:NativeMemorySnapshot,evict:()->Unit):AutoCloseable =
+        reserve?.invoke(bytes,memory,evict) ?: throw NativeWorkUnavailable()
 }
 
 /** Tiny process-local ledger. A fresh OS snapshot is checked on every cancellable retry. */
@@ -109,17 +122,27 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     internal fun originalPatchBudget(memory:NativeMemorySnapshot)=synchronized(lock) {
         OriginalPatchBudget.sample(memory,capacity(memory),reserved)
     }
+    internal fun zoomSample(memory:NativeMemorySnapshot,budget:Int)=synchronized(lock) {
+        val unit=NativeMemoryPolicy.MIB
+        dev.filmroom.diagnostics.DetailMemorySample((capacity(memory)/unit).coerceAtMost(131072).toInt(),
+            (reserved/unit).toInt(),budget,(memory.availableBytes/unit).toInt(),
+            (memory.thresholdBytes/unit).toInt(),count,memory.lowMemory)
+    }
     /** Read-only hint for a negotiated 3072 plan. Preserve a legacy tier:
      * a smaller grid can pass the frame floor but fail the halo probe even
      * where the old envelope fits after retiring an optional cache. Only
      * intermediate tiers shrink around live charges. tryRunIdle admits
      * atomically, including QUICK, before and after any actual retirement. */
-    internal fun stagedZoomBudgetMiB(memory:NativeMemorySnapshot,requested:Int):Int?=synchronized(lock) {
-        val current=NativeMemoryPolicy.chooseZoomBudgetMiB(memory,staged=true) ?: return@synchronized null
+    internal fun stagedZoomBudgetMiB(memory:NativeMemorySnapshot,requested:Int,compact:Boolean=false,pinnedBytes:Long=0L):Int?=synchronized(lock) {
+        val current=NativeMemoryPolicy.chooseZoomBudgetMiB(memory,staged=true,compact=compact) ?: return@synchronized null
         val ceiling=minOf(requested,current)
         if(ceiling==768 || ceiling==NativeMemoryPolicy.MAX_ZOOM_BUDGET_MIB)return@synchronized ceiling
-        val free=capacity(memory)-reserved-NativeWorkReservations.SAFETY_BYTES-NativeWorkReservations.quickAdmissionBytes()
-        NativeMemoryPolicy.stagedZoomBudgetAtMost(minOf(ceiling.toLong(),free/NativeMemoryPolicy.MIB))
+        // The active plan includes exactly these external input bytes.
+        // The reader pins the corresponding passive lease until JNI drains.
+        // Do not discount metadata, other frames or pending evictions.
+        require(pinnedBytes in 0..reserved)
+        val free=capacity(memory)-(reserved-pinnedBytes)-NativeWorkReservations.SAFETY_BYTES-NativeWorkReservations.quickAdmissionBytes()
+        NativeMemoryPolicy.stagedZoomBudgetAtMost(minOf(ceiling.toLong(),free/NativeMemoryPolicy.MIB),compact)
     }
     /** Optional reuse from the prior edit must not shrink the next optical
      * plan. Test for a real change first. Never spend projected savings. */
@@ -179,7 +202,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
      * Bytes and slot remain charged until the synchronous native call returns. */
     fun preemptIdle(){val callback=synchronized(lock){idlePreempt};runCatching{callback?.invoke()}}
     suspend fun <T:Any> tryRunIdle(estimate:Long,memory:NativeMemorySnapshot,onPreempt:()->Unit,
-        minimumSpareBytes:Long=0L,busyAsFailure:Boolean=false,work:suspend ()->T):T? {
+        minimumSpareBytes:Long=0L,busyAsFailure:Boolean=false,input:ZoomInputHandoff?=null,work:suspend ()->T):T? {
         val window=currentCoroutineContext()[ImportPrewarmWindow]
         val lease=synchronized(lock) {
             require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
@@ -201,12 +224,39 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             // Check free room only. Foreground work must be able to use these
             // bytes while a cancelled, synchronous GPU call is still draining.
             if(minimumSpareBytes>capacity-charge-reserved)return null
+            // The pixel bytes are already in the active plan (externalBytes).
+            // Pay only for metadata now. At drain the exact pixel charge stays
+            // in the ledger iff a cache reader or the cache itself still owns it.
+            var active=true
+            var transferred=0L
+            if(input!=null) {
+                require(input.pixelBytes in 1..estimate && input.reserve==null)
+                input.reserve={bytes,current,evict->synchronized(lock) {
+                    val metadata=bytes-input.pixelBytes
+                    if(!active || transferred!=0L || metadata!=64L*1024 ||
+                        current.lowMemory || capacity(current)-reserved-minimumSpareBytes<metadata)
+                        throw NativeWorkUnavailable()
+                    val id=++passiveSerial
+                    val handle=Lease { release {
+                        passive.remove(id);evicting.remove(id)
+                        reserved-=metadata
+                        if(active)transferred=0L else reserved-=input.pixelBytes
+                        check(reserved>=0L)
+                    }}
+                    passive[id]=Passive(bytes,EvictionOrder.DECODED_INPUT,evict)
+                    reserved+=metadata
+                    transferred=input.pixelBytes
+                    handle
+                }}
+            }
             count++;reserved+=charge;idlePreempt=onPreempt
             idleWindow=window
             idleSpare=minimumSpareBytes
             Lease {release {
+                active=false
+                input?.reserve=null
                 idlePreempt=null;idleWindow=null;idleSpare=0
-                count--;reserved-=charge;check(count>=0&&reserved>=0)
+                count--;reserved-=charge-transferred;check(count>=0&&reserved>=0)
             }}
         }
         try {currentCoroutineContext().ensureActive();return work()} finally {lease.close()}

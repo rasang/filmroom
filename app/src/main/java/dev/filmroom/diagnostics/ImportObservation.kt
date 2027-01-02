@@ -17,6 +17,7 @@ internal class ImportObservation : ThreadContextElement<ImportObservation?>, Abs
     var rawDecodeMs:Long?=null
     var rawNativeMs:Long?=null
     var rawPreviewMs:Long?=null
+    var dngTiming: DngTiming? = null
     var width:Int?=null
     var height:Int?=null
     var memoryStage=ImportMemoryStage.UNKNOWN

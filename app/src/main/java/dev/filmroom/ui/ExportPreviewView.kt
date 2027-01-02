@@ -15,6 +15,7 @@ internal class ExportPreviewView(context: Context) : View(context) {
     // Read-only reference to the frame already admitted and decoded for this list row.
     internal val currentFrame: Bitmap? get() = current?.takeUnless { it.isRecycled }
     private var previous: Bitmap? = null
+    private var firstVisibleDraw:(()->Unit)?=null
     private var blend = 1f
     private var light = 0f
     private var lightTarget = false
@@ -73,7 +74,7 @@ internal class ExportPreviewView(context: Context) : View(context) {
         }
     }
     /** Keep the previous visible pixels until the next bitmap is ready, including interrupted fades. */
-    fun show(bitmap: Bitmap, key: String, blackIntro: Boolean = false, maxFadeMs:Long = FADE_DURATION_MS) {
+    fun show(bitmap: Bitmap, key: String, blackIntro: Boolean = false, maxFadeMs:Long = FADE_DURATION_MS, onFirstVisibleDraw:(()->Unit)?=null) {
         if (version == key) return
         val old = if (blend < 1f && width > 0 && height > 0) runCatching {
             val scale = min(1f,1024f/max(width,height))
@@ -82,6 +83,7 @@ internal class ExportPreviewView(context: Context) : View(context) {
             }
         }.getOrNull() ?: current else current
         fade?.cancel(); fade = null
+        firstVisibleDraw = onFirstVisibleDraw
         previous = old; current = bitmap; version = key; transitionCount++; intro = blackIntro
         val fadeDuration=minOf(FADE_DURATION_MS,maxFadeMs.coerceAtLeast(0L))
         val animate = foreground && ValueAnimator.areAnimatorsEnabled() && fadeDuration>0L && (old != null || blackIntro)
@@ -98,7 +100,7 @@ internal class ExportPreviewView(context: Context) : View(context) {
         fade?.cancel(); fade = null; breathing?.cancel(); breathing = null; emphasis?.cancel();emphasis=null
         blend = 1f; previous = null; light = 0f; invalidate()
     }
-    fun release() { finishAnimations(); current = null; version = null; lightTarget = false;strongTarget=false;strength=30f; invalidate() }
+    fun release() { finishAnimations(); firstVisibleDraw = null; current = null; version = null; lightTarget = false;strongTarget=false;strength=30f; invalidate() }
     override fun onDetachedFromWindow() { setForeground(false); super.onDetachedFromWindow() }
     private fun photo(canvas: Canvas, bitmap: Bitmap, alpha: Int) {
         if (bitmap.isRecycled) return
@@ -110,11 +112,18 @@ internal class ExportPreviewView(context: Context) : View(context) {
     private fun drawContent(canvas: Canvas) {
         canvas.drawColor(Color.BLACK)
         previous?.let { photo(canvas,it,if(intro)(max(0f,1f-2f*blend)*255).toInt() else 255) }
-        current?.let { photo(canvas,it,((if(intro && previous!=null)max(0f,2f*blend-1f) else blend)*255).toInt()) }
+        current?.let { photo(canvas,it,currentAlpha()) }
     }
+    private fun currentAlpha()=((if(intro && previous!=null)max(0f,2f*blend-1f) else blend)*255).toInt()
     override fun onDraw(canvas: Canvas) {
         if(!ValueAnimator.areAnimatorsEnabled() && animating)finishAnimations()
         super.onDraw(canvas); drawContent(canvas)
+        if(firstVisibleDraw!=null && foreground && isShown && windowVisibility==VISIBLE &&
+            alpha>0 && currentAlpha()>0 && currentFrame!=null && getGlobalVisibleRect(Rect())) {
+            val notify=firstVisibleDraw
+            firstVisibleDraw=null
+            notify?.invoke()
+        }
         if (light > 0f && current != null) {
             paint.alpha=255
             paint.shader=RadialGradient(width*.38f,height*.38f,max(width,height).toFloat().coerceAtLeast(1f)*(1f+(strength-30f)/240f),

@@ -49,6 +49,21 @@ class ExportPerformanceTest {
         assertEquals(all,SafeInfo.parse(SafeInfo(exportStageTimes=all).fields()).exportStageTimes)
     }
 
+    @Test fun historicalSourceOverlapCountsOnlyTheSharedInterval() {
+        val timing=ExportAttemptTiming()
+        fun span(stage:ExportStageTime,start:Long,end:Long)=timing.elapsed(stage,start*1_000_000,end*1_000_000)
+        span(ExportStageTime.RENDER,10,90)
+        span(ExportStageTime.SAVE,95,125)
+        span(ExportStageTime.REMAINING_PREVIEW,65,100)
+        val times=timing.finish(true).exportStageTimes
+        assertEquals(25.0,times.getValue(ExportStageTime.HISTORY_RENDER),0.0)
+        assertEquals(5.0,times.getValue(ExportStageTime.HISTORY_SAVE),0.0)
+        assertEquals(35.0,times.getValue(ExportStageTime.REMAINING_PREVIEW),0.0)
+        span(ExportStageTime.REMAINING_PREVIEW,130,150)
+        assertEquals(0.0,timing.finish(true).exportStageTimes.getValue(ExportStageTime.HISTORY_SAVE),0.0)
+        assertFalse(ExportStageTime.HISTORY_RENDER in ExportAttemptTiming().finish(true).exportStageTimes)
+    }
+
     @Test fun clickToMediaIncludesIntakeAndWaitButRecoveredAttemptsHaveNoClick() {
         var t=100_000_000L
         val attempt=ExportAttemptTiming(0L){t}

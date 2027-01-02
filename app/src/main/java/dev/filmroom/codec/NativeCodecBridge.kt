@@ -71,10 +71,16 @@ object NativeCodecBridge:CodecNativeApi {
 class PhotoCodecs(private val root: File, private val api:CodecNativeApi=NativeCodecBridge, private val memorySnapshot:()->NativeMemorySnapshot={NativeWorkReservations.unavailableMemory}, private val exportJobsRoot:File?=null, private val rawBatchPreference:()->dev.filmroom.model.RawBatchMode={dev.filmroom.model.RawBatchMode.AUTO}, private val memoryBudgetMiB:()->Int={256}) {
     val available get() = api.available
     private data class InputAdmission(val metadataBytes:Long=0, val jxlDng:Boolean=false, val largeDng:Boolean=false)
-    private suspend fun inputAdmission(input:File):InputAdmission=withContext(Dispatchers.IO) {
+    private suspend fun inputAdmission(input:File, metadataOnly:Boolean=false):InputAdmission=withContext(Dispatchers.IO) {
         // A resource hint, not a format allowlist. Never read outside the native root.
-        if(input.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()))
-            InputAdmission(RawMetadataAdmission.estimatedBytes(input),JxlDngAdmission.matches(input),JxlDngAdmission.isLargeDng(input)) else InputAdmission()
+        if (!input.canonicalFile.toPath().startsWith(root.canonicalFile.toPath())) return@withContext InputAdmission()
+        val hint = RawMetadataAdmission.inspect(input)
+        if (metadataOnly) return@withContext InputAdmission(hint.metadataBytes)
+        // The large-DNG cap already wins over JXL. Only a small, valid DNG needs
+        // a second graph walk. Preserve independent retries on transient I/O.
+        val large = hint.largeDng || (hint.retry && JxlDngAdmission.isLargeDng(input))
+        val jxl = !large && (hint.validDng || hint.retry) && JxlDngAdmission.matches(input)
+        InputAdmission(hint.metadataBytes, jxl, large)
     }
     fun snapshotRawBatch():RawBatchSnapshot=RawBatchSnapshot(rawBatchPreference())
     suspend fun decode(input: File, output: File, profileCorrections: Boolean = true): JSONObject {
@@ -90,7 +96,7 @@ class PhotoCodecs(private val root: File, private val api:CodecNativeApi=NativeC
         }
     }
     suspend fun probe(input: File, profileCorrections: Boolean = true): JSONObject {
-        val metadataBytes=inputAdmission(input).metadataBytes
+        val metadataBytes=inputAdmission(input, metadataOnly = true).metadataBytes
         val request=budget(metadataOnly=true,cameraRaw=metadataBytes>0).put("metadataOnly",true).apply {
             if(!profileCorrections) put("profileCorrections",false)
         }

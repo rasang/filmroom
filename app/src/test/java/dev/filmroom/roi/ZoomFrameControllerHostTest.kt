@@ -22,6 +22,8 @@ import java.time.Duration
 @Config(sdk=[29],application=Application::class)
 class ZoomFrameControllerHostTest {
     private class Provider : ZoomFrameProvider {
+        var sample:dev.filmroom.diagnostics.DetailMemorySample?=null
+        override suspend fun maximumZoomSample()=sample
         val calls=mutableListOf<Int>()
         val automaticCalls=mutableListOf<Int>()
         val results=mutableListOf<Bitmap>()
@@ -803,6 +805,31 @@ class ZoomFrameControllerHostTest {
             f.controller.setPickerCovered(false);assertTrue(f.controller.allowNativeDetail)
             f.controller.foreground(false);assertFalse(f.controller.allowNativeDetail)
             assertEquals(0,f.leases)
+        }finally{f.close()}
+    }
+    @Test fun budgetFloorSkipsImpossibleProviderCallKeepsFrameAndRetriesAfterNewGesture(){
+        val f=Fixture(baseWidth=1536)
+        try {
+            val sample=dev.filmroom.diagnostics.DetailMemorySample(1200,120,512)
+            f.provider.sample=sample
+            f.controller.bind(linear(),EditorState(useGpu=true),f.base,true)
+            f.controller.viewport(2.2)
+            await{f.controller.allowFallbackWarmup}
+            val frame=checkNotNull(f.controller.bitmap)
+            assertEquals(2048,frame.width)
+            assertEquals(listOf(2048),f.provider.calls)
+            assertEquals(1,f.provider.retirements)
+            assertEquals(1,f.observations.count{it.memory==sample &&
+                it.terminal==dev.filmroom.diagnostics.DetailTimingTerminal.RETIRED &&
+                it.failure==dev.filmroom.diagnostics.DetailDiagnosticFailure.MEMORY_BUDGET})
+            f.provider.sample=sample.copy(budgetMiB=624)
+            f.controller.viewport(2.3)
+            pump(350)
+            assertSame(frame,f.controller.bitmap)
+            f.controller.viewport(1.5)
+            f.controller.viewport(2.3)
+            await{f.controller.bitmap?.width==3072}
+            assertEquals(listOf(2048,3072),f.provider.calls)
         }finally{f.close()}
     }
     @Test fun rejectedMaximumDrainsInputAndZoomCachesOnceWhileKeepingTheChargedFrame(){

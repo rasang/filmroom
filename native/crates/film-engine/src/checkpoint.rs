@@ -88,6 +88,12 @@ impl Identity {
     ) -> io::Result<(Self, f64)> {
         Self::validate_source(input, width, height, &configuration)?;
         let start = std::time::Instant::now();
+        // Only the live, descriptor-bound queue attempt can supply this
+        // hash. Checkpoint planes and the profile tree always hash afresh.
+        #[cfg(all(unix, feature = "adreno-gpu"))]
+        let source = crate::encoded_source::checkpoint_digest(input, u64::from(width)*u64::from(height)*12, c)
+            .unwrap_or_else(|| hash_file(input, c))?;
+        #[cfg(not(all(unix, feature = "adreno-gpu")))]
         let source = hash_file(input, c)?;
         let input_ms = start.elapsed().as_secs_f64()*1000.;
         let mut hash = Sha256::new();

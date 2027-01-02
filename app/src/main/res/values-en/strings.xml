@@ -777,7 +777,7 @@
     <string name="lensfun_tca_applied" formatted="false">Applied chromatic aberration correction from the matched lens profile.</string>
     <string name="lensfun_tca_not_applied" formatted="false">A matching lens profile was found, but chromatic aberration correction could not be applied.</string>
     <string name="raw_restore_retry_title" formatted="false">Photo could not be restored yet</string>
-    <string name="raw_restore_retry_message" formatted="false">The original photo has been kept. Check available storage and memory, then retry, or try again later.</string>
+    <string name="raw_restore_retry_message" formatted="false">Your edits are saved. Check available storage, memory and access to the original, then retry. If it’s unavailable, you can select the same original again later.</string>
     <string name="raw_restore_retry_action" formatted="false">Retry</string>
     <string name="raw_restore_later_action" formatted="false">Later</string>
     <string name="embedded_lens_distortion_not_applied" formatted="false">Embedded lens distortion parameters were detected but not applied. Distortion may remain.</string>

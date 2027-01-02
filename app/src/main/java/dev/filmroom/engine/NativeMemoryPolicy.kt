@@ -17,19 +17,22 @@ object NativeMemoryPolicy {
     const val ZOOM_REFINED_MAX_EDGE=3072
     const val MAX_ZOOM_BUDGET_MIB=1024
     private const val MIN_STAGED_ZOOM_MIB=640
+    // v1 native libraries without the explicit lower bound accept 640+ only.
+    internal const val COMPACT_ZOOM_MIB=624
     private const val ZOOM_STEP_MIB=16
     /** No new 768..1024 tiers. Keep the legacy RAM requirements for both. */
-    internal fun stagedZoomBudgetAtMost(ceilingMiB:Long):Int? = when {
+    internal fun stagedZoomBudgetAtMost(ceilingMiB:Long,compact:Boolean=false):Int? = when {
         ceilingMiB>=MAX_ZOOM_BUDGET_MIB -> MAX_ZOOM_BUDGET_MIB
         ceilingMiB>=768 -> 768
         ceilingMiB>=MIN_STAGED_ZOOM_MIB -> ceilingMiB.toInt()/ZOOM_STEP_MIB*ZOOM_STEP_MIB
+        compact && ceilingMiB>=COMPACT_ZOOM_MIB -> COMPACT_ZOOM_MIB
         else -> null
     }
     /** Only the optional 3072 grid may use these larger envelopes. Requiring
      * both physical RAM and four times the requested free headroom keeps a
      * large device under pressure on exactly the ordinary admission policy.
      * Thresholds allow for firmware reservations on 6 and 8 GiB devices. */
-    fun chooseZoomBudgetMiB(memory:NativeMemorySnapshot,staged:Boolean=false):Int? {
+    fun chooseZoomBudgetMiB(memory:NativeMemorySnapshot,staged:Boolean=false,compact:Boolean=false):Int? {
         val ordinary=chooseBudgetMiB(memory.availableBytes,memory.thresholdBytes,memory.lowMemory) ?: return null
         if(memory.lowRamDevice || memory.totalBytes<memory.availableBytes)return ordinary
         val headroom=(memory.availableBytes-memory.thresholdBytes)/MIB
@@ -38,12 +41,12 @@ object NativeMemoryPolicy {
             memory.totalBytes>=5L*1024*MIB && headroom>=4L*768 -> 768
             // Only after the optional 3072 GPU plan handshake. The work
             // ledger also charges the 16 MiB safety reserve and QUICK.
-            staged && memory.totalBytes>=5L*1024*MIB -> stagedZoomBudgetAtMost(headroom/4) ?: ordinary
+            staged && memory.totalBytes>=5L*1024*MIB -> stagedZoomBudgetAtMost(headroom/4,compact) ?: ordinary
             else -> ordinary
         }
     }
     internal fun validRefinementBudget(budgetMiB:Int,edge:Int):Boolean =
-        budgetMiB in 128..512 || (edge==ZOOM_REFINED_MAX_EDGE && stagedZoomBudgetAtMost(budgetMiB.toLong())==budgetMiB)
+        budgetMiB in 128..512 || (edge==ZOOM_REFINED_MAX_EDGE && stagedZoomBudgetAtMost(budgetMiB.toLong(),compact=true)==budgetMiB)
     /** Both JNI paths write RGBA. Input is either a second RGBA bitmap or
      * RGB f32 (including every pre-imaging composite). Native rechecks real
      * strides and buffer capacities once those allocations exist. */

@@ -82,6 +82,31 @@ class JxlDngAdmissionTest {
             assertEquals(listOf(384,128,256,128,128,128,128),api.budgets.toList())
         } finally {root.deleteRecursively()}
     }
+    @Test fun sharedRootScanPreservesDecodeAndMetadataCapsAcrossBothEndianOrders()=runBlocking {
+        val root=kotlin.io.path.createTempDirectory("shared-admission").toFile()
+        try {
+            val api=Api()
+            val codec=PhotoCodecs(root,api,memorySnapshot=high,memoryBudgetMiB={512})
+            val expected=mutableListOf<Int>()
+            for (big in listOf(false,true)) for (sub in listOf(false,true))
+                for (version in listOf(0,1,2)) for (large in listOf(false,true)) {
+                    val input=tiff(root,sub=sub,big=big)
+                    java.io.RandomAccessFile(input,"rw").use {
+                        it.seek(18);it.write(version)
+                        it.setLength(JxlDngAdmission.LARGE_DNG_MIN_BYTES - if (large) 0 else 1)
+                    }
+                    codec.probe(input)
+                    codec.decode(input,File(root,"output"))
+                    expected+=128
+                    expected+=when {
+                        version!=1 -> 128
+                        large -> 512
+                        else -> 384
+                    }
+                }
+            assertEquals(expected,api.budgets.toList())
+        } finally { root.deleteRecursively() }
+    }
     @Test fun missingBudgetAndLowMemoryRefuseBeforeDecode()=runBlocking {
         val root=kotlin.io.path.createTempDirectory("jxl-low").toFile();val input=tiff(root)
         try {

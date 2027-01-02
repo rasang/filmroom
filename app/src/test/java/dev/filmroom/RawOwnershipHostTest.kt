@@ -92,6 +92,71 @@ class RawOwnershipHostTest {
             assertTrue(raw.exists())
         }finally{loaded.preview.recycle();repo.discard(loaded.source)}
     }
+    @Test fun validatedLegacySnapshotRebuildsEvictedRawButRejectsAnUnrelatedRow()=runBlocking {
+        val api=Api();val (repo,uri)=setup(api);val loaded=repo.import(uri)
+        val old=checkNotNull(loaded.source.linearFile)
+        val expected=old.readBytes()
+        val source=loaded.source.localFile
+        val keys=mapOf("source" to source.name,"rawSource" to old.name,
+            "parameters" to dev.filmroom.model.EditorState(brightness=.5f).json())
+        val snapshot=BatchSessionStore.Snapshot(keys,source.name,"test")
+        val item=snapshot.photos.single()
+        try {
+            assertTrue(old.delete())
+            assertThrows(PhotoException::class.java){runBlocking{repo.reopen(source.name,"test",128,old.name)}}
+            assertThrows(SessionOriginals.Unavailable::class.java){
+                runBlocking{repo.reopenSession(snapshot,item.copy(),128)}
+            }
+            assertEquals(1,api.decodeCalls)
+            api.decodeFailureCode="DISK_BUDGET"
+            assertThrows(PhotoException::class.java){runBlocking{repo.reopenSession(snapshot,item,128)}}
+            assertTrue(source.isFile)
+            assertFalse(old.exists())
+            assertTrue(RawDevelopmentCache.recordFile(old).exists())
+            assertEquals(2,api.decodeCalls)
+            api.decodeFailureCode=null
+            val facts=mutableListOf<dev.filmroom.diagnostics.SessionRecoveryInfo>()
+            val result=repo.reopenSession(snapshot,item,128){facts+=it}
+            try {
+                assertEquals(.5f,item.parameters.brightness,0f)
+                assertEquals(3,api.decodeCalls)
+                assertFalse(api.metadataOnly)
+                assertEquals(listOf("MISSING","REBUILT"),facts.mapNotNull { it.spool?.name })
+                val rebuilt=checkNotNull(result.source.linearFile)
+                assertNotEquals(old,rebuilt)
+                assertArrayEquals(expected,rebuilt.readBytes())
+                assertTrue(RawDevelopmentCache.recordFile(rebuilt).isFile)
+            } finally {result.preview.recycle();repo.discard(result.source)}
+        } finally {loaded.preview.recycle();repo.discard(loaded.source)}
+    }
+    @Test fun rawRedevelopmentKeepsRecoveredImprintWhenCacheSidecarIsGone()=runBlocking {
+        val api=Api();val (repo,uri)=setup(api)
+        val app=ApplicationProvider.getApplicationContext<Application>()
+        dev.filmroom.model.EditorPreferences(app).restoreLastPhoto=true
+        val loaded=repo.importEditor(uri,128,dev.filmroom.diagnostics.ImportOrigin.UNKNOWN,true,emptyMap())
+        val source=loaded.source
+        val timestamp="2021:04:12 02:14:46"
+        val saved=BatchSessionStore.Snapshot(mapOf(
+            "source" to source.cacheKey, "rawSource" to source.rawCacheKey,
+            "sourceSha256" to source.sessionSha, "imprintTime" to timestamp),source.cacheKey,"test")
+        try {
+            assertNotNull(source.sessionPin)
+            assertTrue(source.localFile.delete())
+            File(source.localFile.path+".imprint-time").delete()
+            RawDevelopmentCache.delete(checkNotNull(source.linearFile))
+            val restored=repo.reopenSession(saved,saved.photos.single(),128)
+            try {
+                val expected=java.time.LocalDateTime.of(2021,4,12,2,14,46)
+                assertEquals(expected,restored.source.photoMetadata.imprintDateTime())
+                val changed=repo.redevelopRaw(restored.source,false,128)
+                try {
+                    assertEquals(3,api.decodeCalls)
+                    assertEquals(timestamp,changed.source.imprintTime)
+                    assertEquals(expected,changed.source.photoMetadata.imprintDateTime())
+                } finally {changed.preview.recycle();repo.discard(changed.source)}
+            } finally {restored.preview.recycle();repo.discard(restored.source)}
+        } finally {loaded.preview.recycle();repo.discard(source)}
+    }
     @Test fun cancelledNativeImportCleansBothNewFiles()=runBlocking {
         val api=Api().apply{blocking=true};val(repo,uri)=setup(api)
         val context=ApplicationProvider.getApplicationContext<Application>();val dir=File(context.cacheDir,"photo-sources")
@@ -249,6 +314,65 @@ class RawOwnershipHostTest {
     private fun TestScope.awaitRestoreState(check:()->Boolean) {
         repeat(600) { advanceUntilIdle();if(check())return;Thread.sleep(5) }
         fail("Editor restore state did not settle")
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun cancelledLegacyRestoreKeepsOriginalEditsWhenAnotherImportArrives()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val app=ApplicationProvider.getApplicationContext<Application>()
+        val settings=dev.filmroom.model.EditorPreferences(app)
+        val previous=settings.restoreLastPhoto
+        val prefs=app.getSharedPreferences("local-session",0)
+        val (seed,uri)=setup(Api())
+        val loaded=seed.import(uri)
+        val prior=loaded.source
+        val original=prior.localFile.readBytes()
+        val editorState=dev.filmroom.model.EditorState(brightness=.5f,contrast=.25f)
+        val api=Api().apply { blocking=true }
+        val (repo,_)=setup(api)
+        var model:EditorViewModel?=null
+        try {
+            settings.restoreLastPhoto=true
+            assertTrue(checkNotNull(prior.linearFile).delete())
+            assertTrue(prefs.edit().clear().putString("source",prior.cacheKey)
+                .putString("rawSource",prior.rawCacheKey).putString("parameters",editorState.json()).commit())
+            val saved=prefs.all
+            val vm=EditorViewModel(app);model=vm
+            EditorViewModel::class.java.getDeclaredField("repository").apply{isAccessible=true}.set(vm,repo)
+            vm.setPrewarmForeground(false)
+            awaitRestoreState {api.entered.count==0L}
+            vm.cancel()
+            api.release.countDown()
+            awaitRestoreState {vm.state.value.busy==null}
+            assertEquals(saved,prefs.all)
+            assertTrue(prior.localFile.isFile)
+            assertNull(vm.state.value.photo)
+            api.blocking=false
+            val other=original.copyOf().apply{this[lastIndex]=1}
+            shadowOf(app.contentResolver).registerInputStream(uri,other.inputStream())
+            vm.importPhoto(uri)
+            awaitRestoreState {vm.state.value.photo!=null && vm.state.value.busy==null}
+            val active=vm.currentPhotoId
+            assertNotEquals(prior.cacheKey,active)
+            val rows=BatchSessionStore.read(prefs.all,active,"")
+            assertEquals(listOf(prior.cacheKey,active),rows.map{it.source.id})
+            assertEquals(editorState,rows.first().parameters)
+            assertNotEquals(editorState,rows.last().parameters)
+            assertNotNull(rows.first().source.sha)
+            shadowOf(app.contentResolver).registerInputStream(uri,original.inputStream())
+            vm.importPhoto(uri)
+            awaitRestoreState {vm.currentPhotoId!=active && vm.state.value.busy==null}
+            assertEquals(editorState,vm.state.value.parameters)
+            assertEquals(listOf(vm.currentPhotoId,active),vm.batchPhotos.map{it.id})
+            assertEquals(setOf(active,vm.currentPhotoId),BatchSessionStore.retained(prefs.all).first)
+        } finally {
+            api.release.countDown()
+            model?.viewModelScope?.cancel()
+            model?.batchPhotos?.forEach{repo.discard(it.source)}
+            loaded.preview.recycle();seed.discard(prior)
+            settings.restoreLastPhoto=previous
+            prefs.edit().clear().commit();Dispatchers.resetMain()
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

@@ -28,6 +28,33 @@ class ExportPreviewMotionHostTest {
         (field(v,"fade") as? ValueAnimator)?.setCurrentFraction(fraction)
         return Bitmap.createBitmap(320,200,Bitmap.Config.ARGB_8888).also{v.draw(Canvas(it))}
     }
+    @Test fun actualForegroundDrawReportedOnceAfterVisibleAlphaAndNeverAfterReplacement() {
+        val controller=org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        try {
+            val activity=controller.get()
+            val v=ExportPreviewView(activity)
+            activity.setContentView(v)
+            v.layout(0,0,320,200)
+            v.bindJob("a")
+            v.setForeground(true)
+            v.show(bitmap(Color.BLACK),"initial")
+            var count=0
+            v.show(bitmap(Color.RED),"negative",onFirstVisibleDraw={count++})
+            frame(v,0f)
+            assertEquals(0,count)
+            frame(v,1f)
+            frame(v,1f)
+            assertEquals(1,count)
+            v.show(bitmap(Color.BLUE),"another",onFirstVisibleDraw={count++})
+            v.setForeground(false)
+            frame(v,1f)
+            v.show(bitmap(Color.GREEN),"final")
+            v.setForeground(true)
+            frame(v,1f)
+            assertEquals(1,count)
+            v.release()
+        } finally {controller.pause().stop().destroy()}
+    }
     @Test fun allTransitionsBlendWithoutClearingAndRepeatedProgressDoesNotRestart() {
         val v=view();v.show(bitmap(Color.WHITE),"contour",true)
         assertEquals(Color.BLACK,frame(v,0f).getPixel(100,100))

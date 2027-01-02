@@ -12,7 +12,22 @@ import kotlin.coroutines.CoroutineContext
 
 /** Local attempt counters, dimensions and fixed enums only. No photo IDs, hashes, positions or raw strings. */
 enum class DetailAttemptKind { OPEN, REGION, TILE, FIRST_PRESENTATION, VIEWPORT, PREWARM, PREFETCH, WHOLE_FRAME }
-enum class DetailTimingPoint { REQUESTED, SETTLE_END, OPEN_STARTED, DATA_HASH_START, DATA_HASH_END, METERING_START, METERING_END, SOURCE_START, SOURCE_RESERVATION_REQUESTED, SOURCE_RESERVATION_ACQUIRED, DECODE_START, DECODE_END, RESIZE_START, RESIZE_END, SOURCE_HASH_START, SOURCE_HASH_END, SOURCE_END, PLAN_START, PLAN_END, CONTEXT_CREATE_START, CONTEXT_CREATE_END, RENDER_QUEUED, WORKER_STARTED, RESERVATION_REQUESTED, RESERVATION_ACQUIRED, OUTPUT_ALLOCATION_START, OUTPUT_ALLOCATION_END, JNI_ENTER, JNI_EXIT, VALIDATION_START, VALIDATION_END, CONVERSION_START, CONVERSION_END, RETURNED, ADOPTED, FIRST_DRAW, FIRST_REGION_QUEUED, FIRST_REGION_JNI_ENTER, FIRST_REGION_JNI_EXIT, FIRST_REGION_ADOPTED, FIRST_PATCH_DRAW, CENTER_DRAW, WARM_READY, WARM_IN_PROGRESS, PREFETCH_END, NINETY_DRAW }
+// Stable journal ids. These are explicit so that enum reordering cannot
+// reinterpret a previous version's timestamps after an update.
+enum class DetailTimingPoint(internal val diskId:Int) {
+    REQUESTED(0), SETTLE_END(1), OPEN_STARTED(2), DATA_HASH_START(3),
+    DATA_HASH_END(4), METERING_START(5), METERING_END(6), SOURCE_START(7),
+    SOURCE_RESERVATION_REQUESTED(8), SOURCE_RESERVATION_ACQUIRED(9), DECODE_START(10), DECODE_END(11),
+    RESIZE_START(12), RESIZE_END(13), SOURCE_HASH_START(14), SOURCE_HASH_END(15),
+    SOURCE_END(16), PLAN_START(17), PLAN_END(18), CONTEXT_CREATE_START(19),
+    CONTEXT_CREATE_END(20), RENDER_QUEUED(21), WORKER_STARTED(22), RESERVATION_REQUESTED(23),
+    RESERVATION_ACQUIRED(24), OUTPUT_ALLOCATION_START(25), OUTPUT_ALLOCATION_END(26), JNI_ENTER(27),
+    JNI_EXIT(28), VALIDATION_START(29), VALIDATION_END(30), CONVERSION_START(31),
+    CONVERSION_END(32), RETURNED(33), ADOPTED(34), FIRST_DRAW(35),
+    FIRST_REGION_QUEUED(36), FIRST_REGION_JNI_ENTER(37), FIRST_REGION_JNI_EXIT(38), FIRST_REGION_ADOPTED(39),
+    FIRST_PATCH_DRAW(40), CENTER_DRAW(41), WARM_READY(42), WARM_IN_PROGRESS(43),
+    PREFETCH_END(44), NINETY_DRAW(45),
+}
 enum class DetailTimingTerminal { OPEN_READY, PREFETCH_READY, DRAW_CALLBACK, DRAW_NOT_OBSERVED, CANCELLED, FAILED, STALE, RETIRED }
 enum class DetailActualBackend { CPU, WGPU }
 enum class DetailActualQuality { EXACT_SAME_WORKING_GRID, APPROXIMATE_SAME_WORKING_GRID }
@@ -31,6 +46,9 @@ enum class DetailNativeMetric(val id:String,val count:Boolean=false,val stage:In
     WORKER_BUSY_MS("workerBusyMs"), REQUEST_EDGE("requestEdge",true),
     FILM_LOG_BLOCKS("filmLogBlocks",true), FILM_LOG_PIXELS("filmLogPixels",true),
     FILM_LOG_HIT_PIXELS("filmLogHitPixels",true), SCATTER_PIXELS("scatterPixels",true),
+    BOX_HIT_PIXELS("boxHitPixels",true), BOX_EVICTIONS("boxEvictions",true),
+    FILM_LOG_EVICTIONS("filmLogEvictions",true), CONTINUATION_HIT_PIXELS("continuationHitPixels",true),
+    BOX_CACHE_BYTES("boxCacheBytes",true), FILM_LOG_CACHE_BYTES("filmLogCacheBytes",true),
     BOX_PIXELS("boxPixels",true), REUSED_ROWS("reusedRows",true), MAXIMUM_HITS("maximumHits",true),
     CAMERA_FIELD_HITS("cameraFieldHits",true), CAMERA_FRONT_HITS("cameraFrontHits",true),
     SPECTRAL_HITS("spectralHits",true), CALIBRATION_HITS("calibrationHits",true),
@@ -47,11 +65,17 @@ enum class DetailNativeMetric(val id:String,val count:Boolean=false,val stage:In
     TILE_CACHE_HITS("tileCacheHits",true), TILE_CACHE_MISSES("tileCacheMisses",true), GPU_SUBMIT_DELTA("gpuSubmitDelta",true),
     SOURCE_READ_MS("sourceReadMs"), CHAIN_MS("chainMs"), RESULT_COPY_MS("resultCopyMs"),
     PROFILE_PREPARE_MS("profilePrepareMs"), PIPELINE_PREPARE_MS("pipelinePrepareMs"), GLOBAL_FIELDS_MS("globalFieldsMs"), PROOF_TILE_MS("proofTileMs");
+    internal val diskKey get()=when {
+        stage==null -> "dn"+name
+        count -> "dnB"+stage
+        else -> "dnW"+stage
+    }
     fun accepts(value:Double)=value.isFinite() && value>=0 && value<=(if(count)1_800_000_000.0 else 604_800_000.0) && (!count || value==kotlin.math.floor(value))
 }
 enum class DetailDiagnosticFailure { CANCELLED, WORKER_BUSY, MEMORY_ADMISSION, MEMORY_BUDGET, MEMORY_PRESSURE, STORAGE, SOURCE_IO, INVALID_RESULT, UNSUPPORTED, UNAVAILABLE, GPU_UNCERTAIN, GPU_FAILED, ALLOCATION, OTHER }
 /** Coarse, process-local admission estimates only. No source or device identifiers. */
-data class DetailMemorySample(val capacityMiB:Int,val reservedMiB:Int,val budgetMiB:Int) {
+data class DetailMemorySample(val capacityMiB:Int,val reservedMiB:Int,val budgetMiB:Int,
+    val availableMiB:Int?=null,val thresholdMiB:Int?=null,val workers:Int?=null,val lowMemory:Boolean?=null) {
     internal fun valid()=capacityMiB in 0..131072 && reservedMiB in 0..131072 && budgetMiB in 0..1024
 }
 /** DIRECT can still hit the retained optical fields. Use CAMERA_FIELD_HITS to distinguish that case. */
@@ -70,18 +94,9 @@ data class DetailTimingSnapshot(
     val viewportCells:Int?=null,val reusedCells:Int?=null,val memory:DetailMemorySample?=null,val visibleRequest:DetailVisibleRequest?=null,
     val viewportRevision:Long?=null,val panUpWaitMs:Long?=null,val placement:DetailPlacementSample?=null,
 ) {
-    // Even all stages at their individual maxima must fit a 4096-byte
-    // DiagnosticEvent. Shorten only repeated enum prefixes on outlier rows.
-    fun fields():Map<String,Any> {
-        val full=fullFields()
-        if(full.size<65 || full.entries.sumOf{it.key.length+it.value.toString().length+2}<=3500)return full
-        return full.mapKeys{(key,_)->when {
-            key.startsWith("detailTiming") -> "dt"+key.removePrefix("detailTiming")
-            key.startsWith("detailNative") -> "dn"+key.removePrefix("detailNative")
-            else -> key
-        }}
-    }
-    private fun fullFields():Map<String,Any> = buildMap {
+    // Public diagnostic JSON always has descriptive keys. Only the local
+    // 4 KiB journal uses the compact form for a long timing record.
+    fun fields():Map<String,Any> = buildMap {
         if(attempt>0)put("detailAttempt",attempt);if(context>0)put("detailContext",context)
         put("detailKind",kind.name);put("detailTerminal",terminal.name)
         offsets.forEach{(k,v)->if(v in 0..604_800_000L)put("detailTiming"+k.name,v)}
@@ -128,10 +143,14 @@ data class DetailTimingSnapshot(
                 totals("detailUp",it)
             }
         }
-        if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM)memory?.takeIf{it.valid()}?.let{
+        if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM || kind==DetailAttemptKind.WHOLE_FRAME)memory?.takeIf{it.valid()}?.let{
             put("detailCapacityMiB",it.capacityMiB)
             put("detailReservedMiB",it.reservedMiB)
             put("detailBudgetMiB",it.budgetMiB)
+            it.availableMiB?.takeIf{v->v in 0..131072}?.let{v->put("detailAvailableMiB",v)}
+            it.thresholdMiB?.takeIf{v->v in 0..131072}?.let{v->put("detailThresholdMiB",v)}
+            it.workers?.takeIf{v->v in 0..2}?.let{v->put("detailActiveWorkers",v)}
+            it.lowMemory?.let{v->put("detailLowMemory",v)}
         }
         nativeMetrics.forEach{(k,v)->if(k.accepts(v))put("detailNative"+k.name,if(k.count)v.toLong() else v)}
         failure?.let{put("detailFailure",it.name)};if(suppressed in 1..1_000_000)put("detailSuppressed",suppressed)
@@ -158,16 +177,20 @@ data class DetailTimingSnapshot(
                 f["detailProofGapCells"]?.toIntOrNull() ?: -1,
                 f["detailPredictionCoveragePermille"]?.toIntOrNull() ?: -1
             ).takeIf{it.valid()} else null
-            val memory=if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM)
+            val memory=if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM || kind==DetailAttemptKind.WHOLE_FRAME)
                 DetailMemorySample(f["detailCapacityMiB"]?.toIntOrNull() ?: -1,f["detailReservedMiB"]?.toIntOrNull() ?: -1,
-                    f["detailBudgetMiB"]?.toIntOrNull() ?: -1).takeIf{it.valid()} else null
-            return DetailTimingSnapshot(attempt,context,kind,DetailTimingPoint.entries.mapNotNull{k->(f["detailTiming"+k.name] ?: f["dt"+k.name])?.toLongOrNull()?.takeIf{it in 0..604_800_000L}?.let{k to it}}.toMap(),terminal,
+                    f["detailBudgetMiB"]?.toIntOrNull() ?: -1,
+                    f["detailAvailableMiB"]?.toIntOrNull()?.takeIf{it in 0..131072},
+                    f["detailThresholdMiB"]?.toIntOrNull()?.takeIf{it in 0..131072},
+                    f["detailActiveWorkers"]?.toIntOrNull()?.takeIf{it in 0..2},
+                    f["detailLowMemory"]?.toBooleanStrictOrNull()).takeIf{it.valid()} else null
+            return DetailTimingSnapshot(attempt,context,kind,DetailTimingPoint.entries.mapNotNull{k->(f["detailTiming"+k.name] ?: f["dt"+k.name] ?: f["dt"+k.diskId])?.toLongOrNull()?.takeIf{it in 0..604_800_000L}?.let{k to it}}.toMap(),terminal,
                 DetailActualBackend.entries.firstOrNull{it.name==f["detailActualBackend"]},DetailActualQuality.entries.firstOrNull{it.name==f["detailActualQuality"]},f["detailBackendReason"]?.let(DetailBackendReason::fromId),
                 f["detailRequestedGpu"]?.toBooleanStrictOrNull(),f["detailCpuFallback"]?.toBooleanStrictOrNull(),f["detailConfirmedSubmits"]?.toLongOrNull()?.takeIf{it in 0..1_800_000_000L},
                 DetailSourceRoute.entries.firstOrNull{it.name==f["detailSourceRoute"]},w.takeIf{valid},h.takeIf{valid},
                 DetailDiagnosticFailure.entries.firstOrNull{it.name==f["detailFailure"]},f["detailSuppressed"]?.toLongOrNull()?.takeIf{it in 0..1_000_000} ?: 0,
                 f["detailSourceCacheHit"]?.toBooleanStrictOrNull(),DetailRetirementReason.entries.firstOrNull{it.name==f["detailRetirementReason"]},
-                DetailNativeMetric.entries.mapNotNull{k->(f["detailNative"+k.name] ?: f["dn"+k.name])?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused,memory,visible,revision,pan,placement)
+                DetailNativeMetric.entries.mapNotNull{k->(f["detailNative"+k.name] ?: f["dn"+k.name] ?: f[k.diskKey])?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused,memory,visible,revision,pan,placement)
         }
     }
 }
@@ -271,7 +294,8 @@ class DetailTiming(
             width=observed.width
             height=observed.height
             val sum=nativeMetrics.toMutableMap()
-            for((metric,value) in observed.metrics)sum[metric]=if(metric==DetailNativeMetric.LONGEST_WAIT_MS)
+            for((metric,value) in observed.metrics)sum[metric]=if(metric==DetailNativeMetric.LONGEST_WAIT_MS ||
+                metric==DetailNativeMetric.BOX_CACHE_BYTES || metric==DetailNativeMetric.FILM_LOG_CACHE_BYTES)
                 maxOf(sum[metric] ?: 0.0,value) else (sum[metric] ?: 0.0)+value
             fun delta(metric:DetailNativeMetric,from:DetailTimingPoint,to:DetailTimingPoint) {
                 val start=observed.points[from] ?: return

@@ -10,7 +10,7 @@ use super::*;
 pub const MAX_EDGE:u32=1536;
 pub const ZOOM_MAX_EDGE:u32=3072;
 pub(crate) fn extended_budget(mib:u32)->bool {
-    mib==1024 || ((640..=768).contains(&mib) && mib%16==0)
+    mib==1024 || ((624..=768).contains(&mib) && mib%16==0)
 }
 const FULL_FRAME_BYTES_PER_PIXEL:u64=60;
 #[derive(Clone,Copy,Debug,Default,Serialize)]
@@ -540,7 +540,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     }
     #[test]
     fn extra_budgets_are_reserved_for_the_explicit_maximum_zoom() {
-        for budget in [513,624,639,640,641,656,720,736,752,767,768,769,784,1008,1023,1024,1025] {
+        for budget in [513,608,623,624,625,639,640,641,656,720,736,752,767,768,769,784,1008,1023,1024,1025] {
             let mut p=MobileParams::default();
             p.memory_budget_mi_b=budget;
             assert!(p.validate().is_err());
@@ -549,7 +549,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             p.zoom_refinement_edge=Some(3072);
             assert_eq!(p.validate().is_ok(),matches!(budget,768|1024));
             p.zoom_staged_budget_abi=Some(1);
-            assert_eq!(p.validate().is_ok(),matches!(budget,640|656|720|736|752|768|1024));
+            assert_eq!(p.validate().is_ok(),matches!(budget,624|640|656|720|736|752|768|1024));
             assert!(p.check_preview_budget(64).is_err());
             p.mode="export".into();
             assert!(p.validate().is_err());
@@ -564,7 +564,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     }
     #[test]
     fn staged_zoom_negotiation_is_strict_uncached_and_round_trips() {
-        for budget in (640..=768).step_by(16).chain([1024]) {
+        for budget in (624..=768).step_by(16).chain([1024]) {
             let mut p=MobileParams::default();
             p.zoom_refinement_edge=Some(3072);
             p.memory_budget_mi_b=budget;

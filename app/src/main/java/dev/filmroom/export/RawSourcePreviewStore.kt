@@ -18,6 +18,17 @@ import java.security.MessageDigest
 import java.util.UUID
 import kotlin.coroutines.CoroutineContext
 
+/** One non-waiting admission during actual processing. Stage 6 can be
+ * synthesized after JNI returns to publish a scan, too late to start. */
+internal class HistoryPreviewWindow(private val eligible:Boolean) {
+    private enum class State { OPEN, SCHEDULED, CLOSED }
+    private val state=java.util.concurrent.atomic.AtomicReference(State.OPEN)
+    fun claim(stage:Int)=eligible && stage in 2..5 && state.compareAndSet(State.OPEN,State.SCHEDULED)
+    // IO dispatch can be delayed until after the renderer returns.
+    fun start()=state.compareAndSet(State.SCHEDULED,State.CLOSED)
+    fun close(){ state.set(State.CLOSED) }
+}
+
 /** App-private, display-encoded copy of canonical photo input, BEFORE crop/frame/effects.
  * Lives with the export record, not in cache/MediaStore. Never used as scientific render input.
  * Backups deliberately do not carry this artifact; restored/legacy records use source fallback.
@@ -67,7 +78,7 @@ internal object RawSourcePreviewStore {
         return size.width.toLong()*size.height*12 + 8L*1024*1024
     }
 
-    private data class CacheKey(val fileKey: Any, val length: Long, val modified: Long, val width: Int, val height: Int, val isLinear: Boolean)
+    private data class CacheKey(val version: SourceVersion, val width: Int, val height: Int, val isLinear: Boolean)
     private data class CachedJpeg(val bytes: ByteArray, val sha256: String, val width: Int, val height: Int)
     private val cacheLock = Any()
     private val recentCache = object : LinkedHashMap<CacheKey, CachedJpeg>(4, 0.75f, true) {
@@ -75,10 +86,11 @@ internal object RawSourcePreviewStore {
     }
 
     private fun cacheKey(snapshot: File, job: ExportJob, isLinear: Boolean): CacheKey? {
-        val key = ExportSnapshotCopy.fileKey(snapshot) ?: return null
-        val len = snapshot.length()
-        if (len <= 0L) return null
-        return CacheKey(key, len, snapshot.lastModified(), job.sourceWidth, job.sourceHeight, isLinear)
+        // Do not share a display derivative on coarse providers or when
+        // metadata has changed, including a restored millisecond mtime.
+        val version = SourceVersion.capture(snapshot) ?: return null
+        if (version.bytes <= 0L) return null
+        return CacheKey(version, job.sourceWidth, job.sourceHeight, isLinear)
     }
 
     private fun writePreview(dir: File, job: ExportJob, snapshot: File, isLinear:Boolean, coroutine: CoroutineContext) {
@@ -93,7 +105,8 @@ internal object RawSourcePreviewStore {
                 ?: LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
         } else decodeFile(snapshot, MAX_EDGE, coroutine)
         val encoded = writeBitmap(dir, job, bitmap, coroutine)
-        if (key != null && encoded != null && encoded.bytes.size <= 4 * 1024 * 1024) {
+        if (key != null && encoded != null && encoded.bytes.size <= 4 * 1024 * 1024 &&
+            key == cacheKey(snapshot, job, isLinear)) {
             synchronized(cacheLock) { recentCache[key] = encoded }
         }
     }

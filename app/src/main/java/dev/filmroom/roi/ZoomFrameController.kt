@@ -30,6 +30,8 @@ import kotlin.math.abs
 interface ZoomFrameProvider : AutoCloseable {
     /** Optional cancellable input preparation only. Never render or publish here. */
     suspend fun prepareSource(photo:PhotoSource,revision:String) {}
+    /** Null keeps legacy providers on their own admission path. */
+    suspend fun maximumZoomSample():dev.filmroom.diagnostics.DetailMemorySample?=null
     /** Cheap state query. A preparation attempt can lose an idle reservation. */
     fun zoomSourceReady(photo:PhotoSource,revision:String):Boolean=true
     suspend fun render(photo:PhotoSource, parameters:EditorState, baseBitmap:Bitmap, edge:Int, automatic:Boolean):Bitmap
@@ -597,6 +599,28 @@ class ZoomFrameController(
                 ensureActive()
                 if(token!=generation || !request.same(key) || desired==null || moving ||
                     parameterEditing || coveredByPicker || gpuUncertain)return@launch
+                // Recheck after waiting for the foreground slot. Only a hard floor
+                // miss can skip rendering. A decorated frame needs the worker grid.
+                if(edge==ZoomFramePolicy.MAX_EDGE && !request.parameters.preImagingBorder) {
+                    val sample=provider.maximumZoomSample()
+                    ensureActive()
+                    if(token!=generation || !request.same(key) || desired!=edge || moving ||
+                        parameterEditing || coveredByPicker || gpuUncertain)return@launch
+                    if(sample!=null) {
+                        observation.admission(sample)
+                        val grid=PhotoLimits.fit(request.photo.originalWidth,request.photo.originalHeight,edge)
+                        if(sample.budgetMiB==0 || !NativeMemoryPolicy.zoomFrameFloorFits(grid.width,grid.height,
+                                sample.budgetMiB,request.photo.linearFile!=null)) {
+                            observation.frameSize(grid.width,grid.height)
+                            observation.retiring(DetailRetirementReason.RESOURCE_PRESSURE)
+                            observation.finish(DetailTimingTerminal.RETIRED,DetailDiagnosticFailure.MEMORY_BUDGET)
+                            if(readyTier==ZoomFramePolicy.FIRST_EDGE && readyEdge==ZoomFramePolicy.FIRST_EDGE &&
+                                request.same(readyKey) && bitmap!=null)retireForOriginalDetail(token)
+                            if(token==generation)failedEdge=edge
+                            return@launch
+                        }
+                    }
+                }
                 renderStartedAt=SystemClock.uptimeMillis()
                 started=true;changed()
                 // Refinement is optional. Stop an expensive tier rather than leave the

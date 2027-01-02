@@ -51,6 +51,8 @@ data class ImportDiagnosticInfo(
     val rawDecodeMs:Long?=null,
     val rawNativeMs:Long?=null,
     val rawPreviewMs:Long?=null,
+    val preparation: Map<ImportStageTime,Long> = emptyMap(),
+    val dngTiming: DngTiming? = null,
 ) {
     internal fun fields(): Map<String, Any> = buildMap {
         if(origin!=null || phase!=null){
@@ -67,6 +69,8 @@ data class ImportDiagnosticInfo(
         rawDecodeMs?.takeIf{it in 0..MAX_DURATION_MS}?.let{put("importRawDecodeMs",it)}
         rawNativeMs?.takeIf{it in 0..MAX_DURATION_MS}?.let{put("importRawNativeMs",it)}
         rawPreviewMs?.takeIf{it in 0..MAX_DURATION_MS}?.let{put("importRawPreviewMs",it)}
+        for ((stage, ms) in preparation) if (ms in 0..MAX_DURATION_MS) put(stage.key, ms)
+        if (decodedRawFormat == dev.filmroom.codec.RawFormat.DNG) dngTiming?.let { putAll(it.fields()) }
         route?.let { put("importRoute", it.name) }
         failure?.let { put("importFailure", it.name) }
         suffix?.let{put("importSuffix",it.name)}
@@ -100,6 +104,10 @@ data class ImportDiagnosticInfo(
                 OriginalPhotoGrant.entries.firstOrNull{it.name==fields["importOriginalPhotoGrant"]},
                 GpsDiagnosticInfo.fromFields(fields.filterKeys{it.startsWith("importGps")}.mapKeys{it.key.removePrefix("import").replaceFirstChar(Char::lowercaseChar)}),
                 n("importRawDecodeMs",MAX_DURATION_MS),n("importRawNativeMs",MAX_DURATION_MS),n("importRawPreviewMs",MAX_DURATION_MS),
+                buildMap {
+                    for (stage in ImportStageTime.entries) n(stage.key, MAX_DURATION_MS)?.let { put(stage, it) }
+                },
+                if (fields["importDecodedRawFormat"] == "DNG") DngTiming.fromFields(fields) else null,
             )
             return value.takeIf { it.fields().isNotEmpty() }
         }

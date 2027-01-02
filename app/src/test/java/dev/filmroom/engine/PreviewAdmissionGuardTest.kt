@@ -9,6 +9,56 @@ class PreviewAdmissionGuardTest {
     private fun memory(capacity:Long)=NativeMemorySnapshot((capacity+32)*2*mib,0,false,8L*1024*mib)
     private val spare=NativeWorkReservations.quickAdmissionBytes()
 
+    @Test fun zoomInputMovesFromActiveToCacheWithoutPayingForPixelsTwice()=runBlocking {
+        val limiter=NativeWorkLimiter()
+        val charge=624*mib+NativeWorkReservations.SAFETY_BYTES
+        val source=81*mib
+        val meta=64L*1024
+        val handoff=ZoomInputHandoff(source)
+        val fit=memory((charge+spare)/mib+2)
+        lateinit var lease:AutoCloseable
+        assertEquals(true,limiter.tryRunIdle(624*mib,fit,{},spare,input=handoff) {
+            lease=handoff.retain(source+meta,fit){}
+            assertEquals(charge+meta,limiter.reservedBytes())
+            assertThrows(NativeWorkUnavailable::class.java){handoff.retain(source+meta,fit){}}
+            true
+        })
+        assertEquals(source+meta,limiter.reservedBytes())
+        assertThrows(NativeWorkUnavailable::class.java){handoff.retain(source+meta,fit){}}
+        assertNull(limiter.tryRunIdle(624*mib,fit,{},spare){error("duplicate admission")})
+        assertEquals(true,limiter.tryRunIdle(624*mib-source,fit,{},spare){
+            assertEquals(charge+meta,limiter.reservedBytes())
+            true
+        })
+        lease.close()
+        lease.close()
+        assertEquals(0L,limiter.reservedBytes())
+    }
+
+    @Test fun zoomOwnershipCannotBypassPressureOrLeakOnCancellation()=runBlocking {
+        val limiter=NativeWorkLimiter()
+        val size=36*mib
+        val charge=512*mib+NativeWorkReservations.SAFETY_BYTES
+        val handoff=ZoomInputHandoff(size)
+        val fit=memory(1024)
+        val bytes=size+64L*1024
+        val job=launch(start=CoroutineStart.UNDISPATCHED) {
+            limiter.tryRunIdle(512*mib,fit,{},spare,input=handoff) {
+                assertThrows(NativeWorkUnavailable::class.java){handoff.retain(bytes,fit.copy(lowMemory=true)){}}
+                assertThrows(NativeWorkUnavailable::class.java){handoff.retain(bytes,memory(512)){}}
+                assertThrows(NativeWorkUnavailable::class.java){handoff.retain(bytes+1,fit){}}
+                val lease=handoff.retain(bytes,fit){}
+                lease.close()
+                assertEquals(charge,limiter.reservedBytes())
+                awaitCancellation()
+            }
+        }
+        assertTrue(job.isActive)
+        job.cancelAndJoin()
+        assertThrows(NativeWorkUnavailable::class.java){handoff.retain(bytes,fit){}}
+        assertEquals(0L,limiter.reservedBytes())
+    }
+
     @Test fun activeSlotSignalsBusyAndReleaseIsObservableEvenAcrossRegistration()=runBlocking {
         val limiter=NativeWorkLimiter()
         val started=CompletableDeferred<Unit>()
@@ -88,7 +138,7 @@ class PreviewAdmissionGuardTest {
     }
 
     @Test fun everyTierLeavesAnActualQuickChargeEvenWhileDraining()=runBlocking {
-        for(budget in listOf(478L,512L,1024L)+(640L..768L step 16L)) {
+        for(budget in listOf(478L,512L,1024L)+(624L..768L step 16L)) {
             val limiter=NativeWorkLimiter()
             val capacity=budget+16+(spare+mib-1)/mib
             val fit=memory(capacity)
@@ -104,6 +154,25 @@ class PreviewAdmissionGuardTest {
             })
             assertEquals(0L,limiter.reservedBytes())
         }
+    }
+
+    @Test fun intermediateTierOnlyDiscountsItsOwnPinnedPixels()=runBlocking {
+        val limiter=NativeWorkLimiter()
+        val high=memory(1504)
+        val source=81*mib
+        val meta=64L*1024
+        val hold=1504*mib-752*mib-spare-NativeWorkReservations.SAFETY_BYTES-meta
+        limiter.retain(hold,high).use {
+            limiter.retain(source+meta,high).use {
+                assertEquals(656,limiter.stagedZoomBudgetMiB(high,752,compact=true))
+                assertEquals(752,limiter.stagedZoomBudgetMiB(high,752,compact=true,pinnedBytes=source))
+                assertEquals(true,limiter.tryRunIdle(752*mib-source,high,{},spare){true})
+                limiter.retain(1,high).use {
+                    assertEquals(736,limiter.stagedZoomBudgetMiB(high,752,compact=true,pinnedBytes=source))
+                }
+            }
+        }
+        assertEquals(0L,limiter.reservedBytes())
     }
 
     @Test fun stagedZoomUsesCurrentSnapshotAndNeverSpendsPendingEvictionsOrQuickHeadroom()=runBlocking {

@@ -11,6 +11,25 @@ import org.robolectric.annotation.Config
 class ExportExecutionInfoHostTest {
     private fun result(execution: JSONObject) = JSONObject().put("elapsedMs", 125.0).put("metrics",
         JSONObject().put("exportExecution", execution).put("gpu", JSONObject().put("requested",false).put("active",false).put("backend","cpu")))
+    @Test fun denseJournalKeysAreUniqueAndLegacyRowsSurviveUpgrade() {
+        val all=ExportStageTime.entries
+        assertEquals(all.size,all.map{it.diskKey}.distinct().size)
+        val max=all.associateWith{604799999.1234567}
+        val old=all.associate{it.legacyDiskKey to "604799999.1234567"}
+        assertEquals(max,SafeInfo.parse(old).exportStageTimes)
+        val counters="1800000000"
+        val row="post_halation_raw,1,"+List(4){"4294967296"}.joinToString(",")+","+counters+","+
+            List(4){"604800000000"}.joinToString(",")
+        val fields=GpuExportCounters.read(JSONObject().put("exportCounters",org.json.JSONArray(List(10){1_800_000_000L})))!!
+            .fields().mapValues{it.value.toString()}+("gpuWritePassesUs" to List(4){row}.joinToString("/"))
+        val info=SafeInfo.parse(fields).copy(exportStageTimes=max)
+        assertNotNull(info.typedFields()["gpuWritePassesUs"])
+        val event=DiagnosticEvent(253402300799999L,Long.MAX_VALUE,"f".repeat(32),Long.MAX_VALUE,Long.MAX_VALUE,
+            Operation.EXPORT_RENDER,Stage.NATIVE_EXIT,info=info)
+        assertTrue(event.line().toByteArray().size<=4096)
+        assertEquals(info.typedFields(),DiagnosticEvent.parse(event.line())!!.info.typedFields())
+    }
+
     @Test fun exactTypedTelemetryAndGpuSurviveRoundTrip() {
         val info=ExportExecutionInfo.fromNativeResult(result(JSONObject().put("poolStatus","private_bounded")
             .put("workerCap",6).put("admissionWaitMs",2.25).put("interactiveWaits",3).put("interactiveSerialChunks",5).put("activePoolWorkers",6).put("parallelParticleChunks",288).put("serialParticleChunks",5).put("interactiveWaitMs",123.5)
@@ -102,6 +121,11 @@ class ExportExecutionInfoHostTest {
         val metrics=native.getJSONObject("metrics")
         metrics.getJSONObject("gpu").put("exportCounters",org.json.JSONArray((1..10).toList()))
             .put("bindGroups",org.json.JSONArray("[3264,139,2717]")).put("gpuBatches",496)
+        val pass=JSONObject().put("phase","from_film_log").put("mapped",false)
+            .put("planBytes",671088640).put("writerBytes",33554432).put("extraBytes",8388608)
+            .put("peakBytes",33445566).put("stalls",5).put("queueWaitMs",0.125)
+            .put("uploadWaitMs",1.25).put("writeWorkerMs",234.5).put("drainMs",10)
+        metrics.getJSONObject("gpu").put("writePasses",org.json.JSONArray(List(4){pass}))
         val rows=org.json.JSONArray()
         for((i,name) in stages.keys.withIndex())rows.put(JSONObject().put("stage",name).put("elapsedMs",i+0.375))
         for(stage in ExportStageTime.entries.filter { !it.stage.startsWith("app_") && it.stage !in stages })
@@ -110,6 +134,13 @@ class ExportExecutionInfoHostTest {
         val info=ExportExecutionInfo.fromNativeResult(native)
         val typed=info.typedFields()
         for((i,name) in counters.withIndex())assertEquals(name,i+1L,typed[name])
+        val packed="from_film_log,0,671088640,33554432,8388608,33445566,5,125,1250,234500,10000"
+        assertEquals(List(4){packed}.joinToString("/"),typed["gpuWritePassesUs"])
+        assertNull(GpuWritePasses.parse(packed.replace("from_film_log","private_path")))
+        assertNotNull(GpuWritePasses.parse(packed.replace("33445566","334455660")))
+        assertNull(GpuWritePasses.parse(packed.replace("33445566","734455660")))
+        pass.put("phase","private_path")
+        assertNull(ExportExecutionInfo.fromNativeResult(native).typedFields()["gpuWritePassesUs"])
         for((i,name) in stages.values.withIndex())assertEquals(name,i+0.375,typed[name])
         val event=DiagnosticEvent(254327677676,12345,"e".repeat(32),124,617,Operation.EXPORT_RENDER,Stage.NATIVE_EXIT,info=info)
         assertTrue("line size ${event.line().length}",event.line().toByteArray().size<=4096)

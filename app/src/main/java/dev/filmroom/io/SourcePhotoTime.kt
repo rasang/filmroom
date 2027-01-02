@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -11,21 +12,49 @@ import java.util.Locale
 
 /** Query the original provider, never the newly created private copy's filesystem clock. */
 internal object SourcePhotoTime {
-    fun modified(resolver:ContentResolver,uri:Uri,zone:ZoneId=ZoneId.systemDefault()):String? {
-        // Providers differ in supported columns; an unsupported projection must not hide another one.
-        for((column,multiplier) in listOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED to 1L,
-            MediaStore.MediaColumns.DATE_MODIFIED to 1000L)) {
-            val millis=runCatching {
-                resolver.query(uri,arrayOf(column),null,null,null)?.use { cursor ->
-                    val index=cursor.getColumnIndex(column)
-                    if(index<0 || !cursor.moveToFirst() || cursor.isNull(index))null
-                    else Math.multiplyExact(cursor.getLong(index),multiplier).takeIf{it>0}
+    data class Facts(val name: String, val sizeHint: Long?, val modified: String?)
+    private val fields = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED, MediaStore.MediaColumns.DATE_MODIFIED)
+    private val format = DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss", Locale.ROOT)
+
+    fun modified(resolver: ContentResolver, uri: Uri, zone: ZoneId = ZoneId.systemDefault()) =
+        query(resolver, uri, zone).modified
+
+    /** Prefer one Binder call. Some providers reject mixed projections, return fewer
+     * columns than requested, or implement only single-column queries. A null in a
+     * present column is a valid "unknown" and does not need a redundant query. */
+    fun query(resolver: ContentResolver, uri: Uri, zone: ZoneId = ZoneId.systemDefault()): Facts {
+        val values = mutableMapOf<String,Any?>()
+        fun read(projection: Array<String>) {
+            runCatching {
+                resolver.query(uri, projection, null, null, null)?.use { cursor ->
+                    if (!cursor.moveToFirst()) return@use
+                    for (key in projection) runCatching {
+                        val index = cursor.getColumnIndex(key)
+                        if (index >= 0) values[key] = when {
+                            cursor.isNull(index) -> null
+                            key == OpenableColumns.DISPLAY_NAME -> cursor.getString(index)
+                            else -> cursor.getLong(index)
+                        }
+                    }
                 }
-            }.getOrNull() ?: continue
-            val date=runCatching { Instant.ofEpochMilli(millis).atZone(zone).toLocalDateTime().also{require(it.year in 1..9999)} }.getOrNull() ?: continue
-            return date.format(DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss",Locale.ROOT))
+            }
         }
+        read(fields.copyOf())
+        fun get(key: String): Any? {
+            if (key !in values) read(arrayOf(key))
+            return values[key]
+        }
+        val name = PhotoLimits.safeDisplayName(get(fields[0]) as? String)
+        val size = (get(fields[1]) as? Long)?.takeIf { it >= 0 }
+        fun time(key: String, multiplier: Long) = runCatching {
+            val millis = Math.multiplyExact(get(key) as? Long ?: return@runCatching null, multiplier)
+            require(millis > 0)
+            val date = Instant.ofEpochMilli(millis).atZone(zone).toLocalDateTime()
+            require(date.year in 1..9999)
+            date.format(format)
+        }.getOrNull()
         // DATE_ADDED is the gallery insertion time, not the photo's creation time.
-        return null
+        return Facts(name, size, time(fields[2], 1L) ?: time(fields[3], 1000L))
     }
 }

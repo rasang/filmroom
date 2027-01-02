@@ -19,6 +19,43 @@ import java.util.concurrent.atomic.AtomicInteger
 @Config(sdk=[29],application=FilmroomApplication::class)
 class StartupRecoveryHostTest {
     @org.junit.Before fun chosenLanguageForLegacyFixture(){resetAndroidViewModelFactoryForHostTest();dev.filmroom.i18n.L10n.choose(org.robolectric.RuntimeEnvironment.getApplication(),"zh")} 
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun directRepositoryImportWaitsForCleanupAndDoesNotPublishOnFailure()=runBlocking {
+        val app=ApplicationProvider.getApplicationContext<FilmroomApplication>()
+        val original=app.recoveryGate
+        assertTrue(original.awaitAttempt() is StartupRecoveryGate.State.Ready)
+        val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
+        val first=CompletableDeferred<Unit>()
+        val attempts=AtomicInteger()
+        val gate=StartupRecoveryGate(scope){
+            if(attempts.incrementAndGet()==1){first.await();PrivateWorkRecovery.Report(0,1)}
+            else PrivateWorkRecovery.Report(1,0)
+        }
+        val field=FilmroomApplication::class.java.getDeclaredField("recoveryGate").apply{isAccessible=true}
+        field.set(app,gate)
+        val uri=Uri.parse("content://filmroom.recovery/wait")
+        val directory=java.io.File(app.cacheDir,"photo-sources")
+        val before=directory.list().orEmpty().toSet()
+        val stream=checkNotNull(StartupRecoveryHostTest::class.java.getResourceAsStream("/queue/public-source.jpg"))
+        try {
+            shadowOf(app.contentResolver).registerInputStream(uri,stream)
+            val repo=dev.filmroom.io.PhotoRepository(app)
+            val cancelled=async(start=CoroutineStart.UNDISPATCHED){repo.import(uri,128)}
+            assertFalse(cancelled.isCompleted)
+            cancelled.cancelAndJoin()
+            val pending=async(start=CoroutineStart.UNDISPATCHED){runCatching{repo.import(uri,128)}}
+            assertFalse(pending.isCompleted)
+            first.complete(Unit)
+            val error=pending.await().exceptionOrNull() as dev.filmroom.io.PhotoException
+            assertEquals(dev.filmroom.io.PhotoException.Reason.STORAGE,error.reason)
+            assertEquals(before,directory.list().orEmpty().toSet())
+            assertTrue(gate.retry())
+            val loaded=repo.import(uri,128)
+            try { assertTrue(loaded.source.localFile.isFile) }
+            finally {loaded.preview.recycle();repo.discard(loaded.source)}
+            assertEquals(2,attempts.get())
+        } finally {stream.close();field.set(app,original);scope.cancel()}
+    }
     @Test fun startupRemainsResponsiveBlocksImportAndShowsRetryableFailure()=runBlocking {
         val app=ApplicationProvider.getApplicationContext<FilmroomApplication>()
         // Settle the real empty test-directory startup before injecting a controlled gate.

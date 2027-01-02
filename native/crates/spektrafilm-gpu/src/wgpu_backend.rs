@@ -899,6 +899,34 @@ struct PreuploadPool {
     created: usize,
 }
 
+// A mapped file row may fault on first access. Validate while copying,
+// without a second read of the source or any read from MAP_WRITE storage.
+#[inline]
+fn upload_row(dst: &mut [f32], source: &[f32]) -> bool {
+    assert_eq!(dst.len(), source.len());
+    let mut invalid = 0u32;
+    for (out, &value) in dst.iter_mut().zip(source) {
+        *out = value;
+        invalid |= u32::from(!value.is_finite());
+    }
+    invalid == 0
+}
+
+#[test]
+fn upload_row_preserves_bits_and_validates_every_tail() {
+    for n in 1..80 {
+        let mut src: Vec<_> = (0..n).map(|i| [0.,-0.,f32::MAX,f32::from_bits(1)][i%4]).collect();
+        let mut dst=vec![1.;n];
+        assert!(upload_row(&mut dst,&src));
+        assert!(dst.iter().zip(&src).all(|(a,b)|a.to_bits()==b.to_bits()));
+        for bad in [f32::INFINITY,f32::NEG_INFINITY,f32::from_bits(0x7fc00034)] {
+            src[n-1]=bad;
+            assert!(!upload_row(&mut dst,&src));
+            assert!(dst.iter().zip(&src).all(|(a,b)|a.to_bits()==b.to_bits()));
+        }
+    }
+}
+
 /// Two small cores can share one expanded RGB allocation budget. The
 /// second slot is useful on large halation halos and narrow edge tiles.
 /// In-flight vectors belong to the writer and never appear here.
@@ -1500,8 +1528,7 @@ impl WgpuBackend {
                 let mut valid = true;
                 for (out, input) in rows.chunks_exact_mut(row).zip(src[first*stride..].chunks(stride)) {
                     let data = &input[..row];
-                    valid &= crate::finite_f32(data);
-                    out.copy_from_slice(data);
+                    valid &= upload_row(out, data);
                 }
                 valid
             };

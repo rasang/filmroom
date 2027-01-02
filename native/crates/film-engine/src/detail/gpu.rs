@@ -44,6 +44,24 @@ impl BatchSample {
         }
     }
 }
+impl DetailPerformance {
+    fn record_log(&mut self,work:&crate::wide_preview::Work) {
+        *self.film_log_blocks.get_or_insert(0)+=work.film_log_blocks;
+        *self.film_log_pixels.get_or_insert(0)+=work.film_log_pixels;
+        *self.film_log_hit_pixels.get_or_insert(0)+=work.film_log_hit_pixels;
+        *self.scatter_pixels.get_or_insert(0)+=work.scatter_pixels;
+        *self.box_pixels.get_or_insert(0)+=work.box_pixels;
+        *self.reused_rows.get_or_insert(0)+=work.reused_rows;
+        *self.box_hit_pixels.get_or_insert(0)+=work.box_hit_pixels;
+        *self.box_evictions.get_or_insert(0)+=work.box_evictions;
+        *self.film_log_evictions.get_or_insert(0)+=work.film_log_evictions;
+        *self.continuation_hit_pixels.get_or_insert(0)+=work.continuation_hit_pixels;
+        // Fixed partitions shared across all prefixes of this operation.
+        self.box_cache_bytes=Some(work.box_cache_bytes);
+        self.film_log_cache_bytes=Some(work.film_log_cache_bytes);
+    }
+}
+
 struct CachedTile { values: Vec<f32>, touched: u64 }
 #[derive(Default)]
 struct Cache {
@@ -78,6 +96,32 @@ enum TilePhase { Proof, Fill }
 impl Cache {
     fn input_bytes(&self) -> usize {
         self.input.as_ref().map_or(0, RetainedInput::bytes)
+    }
+
+    // Only two *logical* cores meeting at one exact seam qualify. Never use
+    // gutter samples to cover a missing core or mix overlapping ownership.
+    // The map is bounded by MAX_CACHE_ENTRIES and no assembly buffer is needed.
+    fn adjacent_cores(&self, demand:Rect)->Option<[Rect;2]> {
+        let right=demand.x+demand.w;
+        let bottom=demand.y+demand.h;
+        for &a in self.tiles.keys().filter(|a|a.x<=demand.x && a.y<=demand.y) {
+            let x=a.x+a.w;
+            let y=a.y+a.h;
+            if demand.x<x && x<right && y>=bottom {
+                if let Some(&b)=self.tiles.keys().find(|b|b.x==x && b.x+b.w>=right
+                    && b.y<=demand.y && b.y+b.h>=bottom) {return Some([a,b]);}
+            } else if demand.y<y && y<bottom && x>=right {
+                if let Some(&b)=self.tiles.keys().find(|b|b.y==y && b.y+b.h>=bottom
+                    && b.x<=demand.x && b.x+b.w>=right) {return Some([a,b]);}
+            }
+        }
+        None
+    }
+
+    // A continuation can only use idle capacity, including across prefix
+    // batches. Account for already prepared inputs by capacity until consumed.
+    fn spare(&self,limit:usize,queued:usize,next:usize)->usize {
+        limit.saturating_sub(self.bytes).saturating_sub(queued).saturating_sub(next)
     }
 }
 
@@ -819,6 +863,12 @@ impl GpuDetail {
         ctx.performance.scatter_pixels=proof_work.scatter_pixels;
         ctx.performance.box_pixels=proof_work.box_pixels;
         ctx.performance.reused_rows=proof_work.reused_rows;
+        ctx.performance.box_hit_pixels=proof_work.box_hit_pixels;
+        ctx.performance.box_evictions=proof_work.box_evictions;
+        ctx.performance.film_log_evictions=proof_work.film_log_evictions;
+        ctx.performance.continuation_hit_pixels=proof_work.continuation_hit_pixels;
+        ctx.performance.box_cache_bytes=proof_work.box_cache_bytes;
+        ctx.performance.film_log_cache_bytes=proof_work.film_log_cache_bytes;
         ctx.performance.proof_tile_ms=Some(proof_started.elapsed().as_secs_f64()*1000.);
         ctx.performance.gpu_submit_delta=Some(backend.thread_submits().saturating_sub(before));
         if config.original_grid {ctx.performance.batches=Some(build_batches.finish(backend));}
@@ -905,12 +955,7 @@ impl GpuDetail {
                 *performance.source_read_ms.get_or_insert(0.)+=read_ms;
                 *performance.chain_ms.get_or_insert(0.)+=(prefix_started.elapsed().as_secs_f64()*1000.-read_ms).max(0.);
                 self.completed_submits.fetch_add(submits,Ordering::AcqRel);
-                *performance.film_log_blocks.get_or_insert(0)+=log.work.film_log_blocks;
-                *performance.film_log_pixels.get_or_insert(0)+=log.work.film_log_pixels;
-                *performance.film_log_hit_pixels.get_or_insert(0)+=log.work.film_log_hit_pixels;
-                *performance.scatter_pixels.get_or_insert(0)+=log.work.scatter_pixels;
-                *performance.box_pixels.get_or_insert(0)+=log.work.box_pixels;
-                *performance.reused_rows.get_or_insert(0)+=log.work.reused_rows;
+                performance.record_log(&log.work);
                 Ok(v)
             },
             _=>{ self.failed.store(true,Ordering::Release); Err(DetailError::GpuExecutionFailed) }
@@ -1006,12 +1051,7 @@ impl GpuDetail {
                     // the suffix. Never evict a ready tile to retain a raw halo.
                     *window=continuation.filter(|c|c.bytes()<=available.min(self.cache_limit/2))
                         .map(RetainedInput::Split);
-                    *performance.film_log_blocks.get_or_insert(0)+=log.work.film_log_blocks;
-                    *performance.film_log_pixels.get_or_insert(0)+=log.work.film_log_pixels;
-                    *performance.film_log_hit_pixels.get_or_insert(0)+=log.work.film_log_hit_pixels;
-                    *performance.scatter_pixels.get_or_insert(0)+=log.work.scatter_pixels;
-                    *performance.box_pixels.get_or_insert(0)+=log.work.box_pixels;
-                    *performance.reused_rows.get_or_insert(0)+=log.work.reused_rows;
+                    performance.record_log(&log.work);
                     spektrafilm_gpu::ExportInput::from(v)
                 },
                 _=>{ self.failed.store(true,Ordering::Release); return Err(DetailError::GpuExecutionFailed); }
@@ -1180,6 +1220,15 @@ impl GpuDetail {
                     tile.touched=touched;
                     copy_core(&tile.values,self.payload(key),key,demand,sample,output,cancel)?;
                     *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
+                } else if self.original_grid && total==1 && let Some(pair)=cache.adjacent_cores(demand) {
+                    let started=Instant::now();
+                    for k in pair {
+                        let tile=cache.tiles.get_mut(&k).unwrap();
+                        tile.touched=touched;
+                        copy_core(&tile.values,self.payload(k),k,demand,sample,output,cancel)?;
+                        *performance.tile_cache_hits.as_mut().unwrap()+=1;
+                    }
+                    *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
                 } else {missing.push(key);}
             }
             if missing.is_empty() {continue;}
@@ -1216,27 +1265,21 @@ impl GpuDetail {
                     }
                     let mut prepared:Vec<(Rect,Rect,Rect,Vec<f32>)>=Vec::with_capacity(chunk_cells.len());
                     let mut chunk_window=cache.input.take();
-                    let last_in_chunk=chunk_cells.len().saturating_sub(1);
-                    for (ci,(cell,payload,outer)) in chunk_cells.into_iter().enumerate() {
+                    let mut queued=0usize;
+                    for (cell,payload,outer) in chunk_cells {
                         check_completion(cancel)?;
-                        let queued:usize=prepared.iter().map(|(_,_,_,v)|v.capacity()*4).sum();
                         let need=outer.w.saturating_mul(outer.h).saturating_mul(12);
-                        let avail=if ci==last_in_chunk {
-                            0
-                        } else {
-                            self.cache_limit
-                                .saturating_sub(cache.bytes)
-                                .saturating_sub(queued)
-                                .saturating_sub(need)
-                        };
+                        let avail=cache.spare(self.cache_limit,queued,need);
                         let input=self.render_split_prefix(pipe,outer,TilePhase::Fill,cancel,&mut performance,&mut chunk_window,avail,&mut cache.scratch)?;
+                        queued=queued.saturating_add(input.capacity()*4);
+                        chunk_window=chunk_window.filter(|v|v.bytes()<=cache.spare(self.cache_limit,queued,0));
                         prepared.push((cell,payload,outer,input));
                     }
-                    drop(chunk_window);
                     let suffix_scope=self.backend.original_tile_scope(prepared.len(),pixels,cache.scratch.take());
                     for (cell,payload,outer,input) in prepared {
                         check_completion(cancel)?;
                         *performance.tile_cache_misses.as_mut().unwrap()+=1;
+                        let charged=input.capacity()*4;
                         let input=spektrafilm_gpu::ExportInput::from(input);
                         let values=self.render_split_suffix(&session,payload,outer,TilePhase::Fill,&input,cancel,&mut performance)?;
                         drop(input);
@@ -1244,8 +1287,13 @@ impl GpuDetail {
                         copy_core(&values,payload,cell,demand,sample,output,cancel)?;
                         *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
                         check_completion(cancel)?;
+                        queued-=charged;
+                        chunk_window=chunk_window.filter(|v|v.bytes()<=cache.spare(self.cache_limit,queued,values.capacity()*4));
                         self.insert(&mut cache,cell,values);
                     }
+                    debug_assert_eq!(queued,0);
+                    check_completion(cancel)?;
+                    cache.input=chunk_window;
                     cache.scratch=self.backend.finish_original_tiles(suffix_scope,pixels);
                 }
             } else {
@@ -2201,6 +2249,88 @@ mod tests {
         assert_eq!(file.stream_position().unwrap(),113);
         fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(96).unwrap();
         assert!(read_rect(&file,61,43,r,&CancellationToken::new()).is_err());
+    }
+
+    #[test]
+    fn original_adjacent_shifted_patches_keep_logical_seams_gutters_and_bits() {
+        let size=(19,15);
+        let token=CancellationToken::new();
+        let demand=Rect{x:3,y:2,w:11,h:10};
+        let sample=demand.expand(1,size.0,size.1);
+        let pixel=|x:usize,y:usize|[x as f32,y as f32,
+            if (x+y)%2==0 {-0.} else {f32::from_bits(1)}];
+        for [a,b] in [
+            [Rect{x:1,y:1,w:6,h:13},Rect{x:7,y:2,w:9,h:10}],
+            [Rect{x:3,y:0,w:13,h:5},Rect{x:2,y:5,w:12,h:9}]] {
+            let mut cache=Cache::default();
+            for k in [a,b] {
+                let r=k.expand(1,size.0,size.1);
+                let mut values=Vec::new();
+                for y in r.y..r.y+r.h {for x in r.x..r.x+r.w {
+                    // Poison the interior gutter: no neighbouring logical
+                    // pixel may ever be read from this overlap.
+                    let internal=if a.y+a.h==b.y {
+                        (k==a && y==b.y) || (k==b && y+1==b.y)
+                    } else {(k==a && x==b.x) || (k==b && x+1==b.x)};
+                    values.extend(if internal {[f32::NAN;3]} else {pixel(x,y)});
+                }}
+                cache.tiles.insert(k,CachedTile{values,touched:0});
+            }
+            let pair=cache.adjacent_cores(demand).unwrap();
+            assert_eq!(pair,[a,b]);
+            let mut output=vec![f32::NAN;sample.w*sample.h*3];
+            for k in pair.into_iter().rev() {
+                copy_core(&cache.tiles[&k].values,k.expand(1,size.0,size.1),k,demand,sample,&mut output,&token).unwrap();
+            }
+            for y in 0..sample.h {for x in 0..sample.w {
+                let i=(y*sample.w+x)*3;
+                let expected=pixel(x+sample.x,y+sample.y);
+                for c in 0..3 {assert_eq!(output[i+c].to_bits(),expected[c].to_bits());}
+            }}
+            let tile=cache.tiles.remove(&b).unwrap();
+            assert!(cache.adjacent_cores(demand).is_none());
+            cache.tiles.insert(Rect{x:b.x+1,y:b.y+1,..b},tile);
+            assert!(cache.adjacent_cores(demand).is_none());
+        }
+    }
+
+    #[test]
+    fn original_continuation_cannot_displace_ready_tiles_or_queued_inputs() {
+        let mut cache=Cache{bytes:11<<20,..Default::default()};
+        let mut retained=Vec::<f32>::with_capacity(1<<20);
+        retained.push(0.);
+        let held=RetainedInput::Source(SourceWindow{
+            rect:Rect{x:0,y:0,w:1,h:1},values:retained,
+        });
+        let need=held.bytes();
+        assert!(need>=4<<20);
+        let limit=cache.bytes+need+(9<<20);
+        assert_eq!(cache.spare(limit,6<<20,3<<20),need);
+        assert!(cache.spare(limit,6<<20,(3<<20)+4)<need);
+        cache.bytes+=3<<20;
+        assert_eq!(cache.spare(limit,3<<20,3<<20),need);
+        assert_eq!(cache.spare(limit,usize::MAX,1),0);
+        assert_eq!(cache.spare(0,1,1),0);
+    }
+
+    #[test]
+    fn original_work_counts_evictions_once_and_shares_cache_partitions() {
+        let mut p=DetailPerformance::default();
+        let w=crate::wide_preview::Work{film_log_blocks:2,box_hit_pixels:201,
+            box_evictions:3,film_log_evictions:1,continuation_hit_pixels:120,
+            box_cache_bytes:32<<20,film_log_cache_bytes:16<<20,..Default::default()};
+        p.record_log(&w);
+        p.record_log(&w);
+        assert_eq!(p.film_log_blocks,Some(4));
+        assert_eq!(p.box_hit_pixels,Some(402));
+        assert_eq!(p.box_evictions,Some(6));
+        assert_eq!(p.film_log_evictions,Some(2));
+        assert_eq!(p.continuation_hit_pixels,Some(240));
+        assert_eq!(p.box_cache_bytes,Some(32<<20));
+        assert_eq!(p.film_log_cache_bytes,Some(16<<20));
+        let json=serde_json::to_value(p).unwrap();
+        assert_eq!(json["boxCacheBytes"],32<<20);
+        assert_eq!(json["filmLogEvictions"],2);
     }
 
     #[test]

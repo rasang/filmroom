@@ -179,8 +179,10 @@ data class PhotoMetadata private constructor(private val attributes:Map<String,S
         fun readCaptureMetadata(input:java.io.InputStream):PhotoMetadata=try {
             fromExif(ExifInterface(input),null)
         }catch(_:Exception){unavailable()}catch(_:OutOfMemoryError){unavailable()}
-        fun read(file:File):PhotoMetadata=try {
-            val cr3=CanonCr3CaptureMetadata.read(file,SCHEMA.values.map{it.group to it.tag}.toSet())
+        fun read(file: File): PhotoMetadata = read(file, checkCanonCr3 = true)
+        internal fun read(file: File, checkCanonCr3: Boolean): PhotoMetadata = try {
+            val cr3 = if (checkCanonCr3)
+                CanonCr3CaptureMetadata.read(file, SCHEMA.values.map { it.group to it.tag }.toSet()) else null
             if(cr3!=null)fromCanonCr3(cr3) else fromExif(ExifInterface(file.absolutePath),file)
         } catch(_:Exception){unavailable()} catch(_:OutOfMemoryError){unavailable()}
         private fun fromExif(exif:ExifInterface,file:File?):PhotoMetadata {

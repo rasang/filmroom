@@ -10,7 +10,12 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
-import android.provider.OpenableColumns
+import dev.filmroom.BatchSessionStore
+import dev.filmroom.FilmroomApplication
+import dev.filmroom.lifecycle.StartupRecoveryGate
+import dev.filmroom.diagnostics.SessionRecoveryInfo
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FilterOutputStream
@@ -31,6 +36,8 @@ import dev.filmroom.diagnostics.Diagnostics
 import dev.filmroom.diagnostics.ImportDiagnosticInfo
 import dev.filmroom.diagnostics.ImportOrigin
 import dev.filmroom.diagnostics.ImportPhase
+import dev.filmroom.diagnostics.ImportStageTime
+import dev.filmroom.diagnostics.ImportTiming
 import dev.filmroom.diagnostics.GpsDiagnosticInfo
 import dev.filmroom.diagnostics.GpsDiagnosticPhase
 import dev.filmroom.diagnostics.ImportRoute
@@ -96,6 +103,19 @@ class PhotoSource internal constructor(
     var originalUri: String? = null
         private set
     internal fun rememberOriginalUri(value: String?) { originalUri = OriginalPhotoUri.sanitize(value) }
+    // Editor-only identity. Never serialize these as an export identity or a diagnostic field.
+    internal var sessionSha: String? = null
+    @Volatile internal var sessionStamp: String? = null
+    internal var sessionSpoolStamp: String? = null
+    @Volatile internal var sessionPin: File? = null
+    internal var imprintTime: String? = null
+    internal fun sessionIdentity(sha: String?, pin: File?, modified: String?) {
+        sessionSha = sha
+        sessionPin = pin
+        imprintTime = modified
+        sessionStamp = if (pin == null) null else SessionOriginals.stamp(localFile)
+        sessionSpoolStamp = if (sha == null) null else linearFile?.let(SessionOriginals::stamp)
+    }
     private val legacyDevelopmentWarning=developmentWarning
     /** Source facts are retained; visible wording follows the current app language without re-decoding. */
     val developmentWarning:String? get()=developmentMessages?.mapNotNull{it.render()}?.takeIf{it.isNotEmpty()}?.joinToString("\n") ?: legacyDevelopmentWarning
@@ -126,7 +146,12 @@ class PhotoSource internal constructor(
         AutoCloseable { synchronized(detailLeaseLock){if(!closed){closed=true;detailReaders--;if(discardRequested && detailReaders==0){if(variantDiscardOnly)deleteVariantSpoolOnly() else deleteSourceFiles()}}} }
     }
     private fun deleteVariantSpoolOnly(){linearFile?.let(RawDevelopmentCache::delete)}
-    private fun deleteSourceFiles(){File(localFile.path+".imprint-time").delete();localFile.delete();deleteVariantSpoolOnly()}
+    private fun deleteSourceFiles() {
+        runCatching { SessionOriginals.release(sessionPin) }
+        File(localFile.path+".imprint-time").delete()
+        localFile.delete()
+        deleteVariantSpoolOnly()
+    }
     internal fun discardVariantSpoolWhenUnused(){try{releaseDetailCaches()}finally{previewMetering.close();synchronized(detailLeaseLock){if(!discardRequested){variantDiscardOnly=true;discardRequested=true;if(detailReaders==0)deleteVariantSpoolOnly()}}}}
     internal fun discardWhenUnused(){try{releaseDetailCaches()}finally{previewMetering.close();synchronized(detailLeaseLock){variantDiscardOnly=false;discardRequested=true;if(detailReaders==0)deleteSourceFiles()}}}
     private val previewMutex=Mutex()
@@ -253,6 +278,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
     private val outputAssets = context.applicationContext.assets
     private val importContext = context.applicationContext
     private val resolver = importContext.contentResolver
+    private val originals by lazy { SessionOriginals(importContext) }
     private val sourceDirectory = File(context.applicationContext.cacheDir, "photo-sources")
     private val privateRoots = arrayOf(context.applicationContext.cacheDir.canonicalFile, context.applicationContext.filesDir.canonicalFile)
     private val engineDataDirectory = File(context.applicationContext.filesDir, "engine-data").canonicalFile
@@ -297,14 +323,37 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         PendingCleanupReport(removed, finalized, unresolved)
     }
 
+    // Direct repository users may start before an editor exists. Never publish an
+    // input or a rebuilt spool while startup cleanup can still unlink it.
+    private suspend fun awaitSourceRecovery() {
+        val gate = (importContext as? FilmroomApplication)?.recoveryGate ?: return
+        if (gate.state.value is StartupRecoveryGate.State.Ready) return
+        val attempt = gate.awaitAttempt()
+        if (attempt is StartupRecoveryGate.State.Failed) {
+            throw PhotoException(PhotoException.Reason.STORAGE,
+                dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_5ec95121dc94, attempt.report.failed))
+        }
+    }
+
     suspend fun import(uri: Uri, previewMaxEdge: Int = PhotoLimits.PREVIEW_EDGE,
         origin: ImportOrigin = ImportOrigin.UNKNOWN,
         profileCorrections: Boolean = true,
-        onStage: suspend (ImportDiagnosticInfo) -> Unit = {}): LoadedPhoto {
+        onStage: suspend (ImportDiagnosticInfo) -> Unit = {}): LoadedPhoto =
+        importPrivate(uri, previewMaxEdge, origin, profileCorrections, false, emptyMap(), onStage)
+
+    internal suspend fun importEditor(uri: Uri, previewMaxEdge: Int, origin: ImportOrigin,
+        profileCorrections: Boolean, matches: Map<String,BatchSessionStore.Photo>,
+        onStage: suspend (ImportDiagnosticInfo) -> Unit = {}): LoadedPhoto =
+        importPrivate(uri, previewMaxEdge, origin, profileCorrections, true, matches, onStage)
+
+    private suspend fun importPrivate(uri: Uri, previewMaxEdge: Int, origin: ImportOrigin,
+        profileCorrections: Boolean, editor: Boolean, matches: Map<String,BatchSessionStore.Photo>,
+        onStage: suspend (ImportDiagnosticInfo) -> Unit): LoadedPhoto {
         require(previewMaxEdge in 1..PhotoLimits.MAX_DECODE_EDGE)
         var produced: LoadedPhoto? = null
         var handedOff = false
         var phase = ImportPhase.PREPARE
+        val timing = ImportTiming()
         var copiedBytes = 0L
         var sourceBytes:Long?=null
         var sizeHintBytes:Long?=null
@@ -318,7 +367,9 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             observation.width,observation.height,observation.memoryStage,
             if(failure?.let(::classifyImportCause)==dev.filmroom.diagnostics.ImportFailure.MEMORY_ALLOCATION && observation.memory?.failure==null)
                 (observation.memory?:dev.filmroom.diagnostics.ImportMemoryInfo()).copy(failure=dev.filmroom.diagnostics.ImportMemoryFailure.JVM_ALLOCATION) else observation.memory,observation.rawFormat,gps=gps,
-            rawDecodeMs=observation.rawDecodeMs,rawNativeMs=observation.rawNativeMs,rawPreviewMs=observation.rawPreviewMs)
+            rawDecodeMs=observation.rawDecodeMs,rawNativeMs=observation.rawNativeMs,rawPreviewMs=observation.rawPreviewMs,
+            preparation = if (phase == ImportPhase.COMPLETE || failure != null) timing.snapshot() else emptyMap(),
+            dngTiming = observation.dngTiming)
         fun enrich(error: PhotoException):PhotoException = try {
             // Best-effort terminal observation, separately named from decision-time facts.
             runCatching { importMemorySnapshot() }.getOrNull()?.let { snapshot ->
@@ -330,9 +381,10 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 error.uiMessage, error.importDiagnostic ?: facts(error), error.codecDetail)
         } catch(_:Throwable) { error }
         suspend fun emitStage(){
-            try { onStage(facts()) } catch(c:CancellationException){throw c} catch(_:Throwable){}
+            try { timing.measure(ImportStageTime.JOURNAL) { onStage(facts()) } } catch(c:CancellationException){throw c} catch(_:Throwable){}
         }
         try {
+            awaitSourceRecovery()
             val rawBatch=codecs.snapshotRawBatch()
             val result = withContext(Dispatchers.IO+rawBatch+observation) {
                 val job = currentCoroutineContext()
@@ -340,19 +392,27 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 if (uri.scheme != "content") {
                     throw PhotoException(PhotoException.Reason.UNREADABLE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_075e5b2e2761))
                 }
-                if (!sourceDirectory.isDirectory && !sourceDirectory.mkdirs()) {
+                if (!sourceDirectory.isDirectory) sourceDirectory.mkdir()
+                if (!SessionOriginals.trustedDirectory(sourceDirectory)) {
                     throw PhotoException(PhotoException.Reason.STORAGE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_f145e6465120))
                 }
                 val privateCopy = File.createTempFile("source-", ".image", sourceDirectory)
                 var preview: Bitmap? = null
                 var rawSpool: File? = null
                 var retained = false
+                var pin: File? = null
                 try {
-                    val name = queryName(uri)
+                    // Retain a content identity for the live editor even with restore off.
+                    // Enabling it later must not require re-importing the selected source.
+                    val settings = if (editor) dev.filmroom.model.EditorPreferences(importContext) else null
+                    val digest = if (editor) SessionOriginals.digest() else null
+                    val header = ByteArray(dev.filmroom.io.formats.PhotoHeaders.MAX_PREFIX_BYTES)
+                    var headerSize = 0
+                    val (name, sizeHint, sourceModified) = timing.measure(ImportStageTime.QUERY) {
+                        SourcePhotoTime.query(resolver, uri)
+                    }
                     suffix=if(name.length>=160)dev.filmroom.diagnostics.ImportSuffix.UNKNOWN else dev.filmroom.diagnostics.ImportSuffix.fromName(name)
-                    val sizeHint = querySizeHint(uri)
                     sizeHintBytes=sizeHint
-                    val sourceModified = SourcePhotoTime.modified(resolver, uri)
                     if (!PhotoLimits.hasImportSpace(sourceDirectory.usableSpace, sizeHint)) {
                         throw PhotoException(PhotoException.Reason.STORAGE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_9392b8f7c99e))
                     }
@@ -360,16 +420,18 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                     observation.memoryStage=dev.filmroom.diagnostics.ImportMemoryStage.SOURCE_COPY
                     phase = ImportPhase.SOURCE_OPEN
                     emitStage()
-                    PhotoLocationAccess.open(importContext, uri){gps=it}?.use { input ->
+                    timing.measure(ImportStageTime.OPEN) {
+                        PhotoLocationAccess.open(importContext, uri) { gps = it }
+                    }?.use { input ->
                         phase = ImportPhase.PRIVATE_OPEN
-                        privateCopy.outputStream().buffered().use { output ->
+                        privateCopy.outputStream().use { output ->
                             phase = ImportPhase.SOURCE_READ
                             emitStage()
-                            val buffer = ByteArray(64 * 1024)
+                            val buffer = ByteArray(SessionOriginals.COPY_BUFFER)
                             while (true) {
                                 job.ensureActive()
                                 phase = ImportPhase.SOURCE_READ
-                                val count = input.read(buffer)
+                                val count = timing.measure(ImportStageTime.READ) { input.read(buffer) }
                                 if (count < 0) break
                                 if (count == 0) continue
                                 phase = ImportPhase.COPY_ADMISSION
@@ -381,22 +443,34 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                                     throw PhotoException(PhotoException.Reason.STORAGE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_276ad5585012))
                                 }
                                 phase = ImportPhase.PRIVATE_WRITE
-                                output.write(buffer, 0, count)
+                                timing.measure(ImportStageTime.WRITE) { output.write(buffer, 0, count) }
+                                if (digest != null) timing.measure(ImportStageTime.DIGEST) { digest.update(buffer, 0, count) }
+                                if (headerSize < header.size) {
+                                    val bytes = minOf(count, header.size - headerSize)
+                                    buffer.copyInto(header, headerSize, 0, bytes)
+                                    headerSize += bytes
+                                }
                                 copiedBytes += count
                                 remainingCopyWindow -= count
                             }
                             phase = ImportPhase.PRIVATE_CLOSE
+                            if (settings?.restoreLastPhoto == true)
+                                timing.measure(ImportStageTime.SYNC) { output.fd.sync() }
                         }
                         phase = ImportPhase.SOURCE_CLOSE
                     } ?: throw FileNotFoundException("Photo provider returned no stream")
                     job.ensureActive()
                     sourceBytes=copiedBytes
-                    sourceModified?.let { File(privateCopy.path+".imprint-time").writeText(it) }
+                    val sha = digest?.let { timing.measure(ImportStageTime.DIGEST) { SessionOriginals.hex(it.digest()) } }
+                    val matched = sha?.let(matches::get)
+                    val modified = matched?.source?.imprintTime?.takeIf { PhotoMetadata.parseImprintDate(it) != null } ?: sourceModified
+                    modified?.let { File(privateCopy.path+".imprint-time").writeText(it) }
                     observation.memoryStage=dev.filmroom.diagnostics.ImportMemoryStage.INPUT_METADATA
                     phase = ImportPhase.INPUT_PROBE
-                    emitStage()
                     val loaded = loadPrivate(privateCopy, name, previewMaxEdge, job, null,
-                        profileCorrections = profileCorrections,
+                        profileCorrections = matched?.parameters?.profileCorrections ?: profileCorrections,
+                        prefetched = timing.measure(ImportStageTime.PROBE) { PhotoInputHeader(header, headerSize) },
+                        importTiming = timing,
                         onInput = { header, selectedRoute ->
                             format = header.identified.format
                             route = selectedRoute
@@ -406,6 +480,10 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                     gps=gps.copy(phase=GpsDiagnosticPhase.IMPORT_SNAPSHOT,input=loaded.source.photoMetadata.diagnosticGpsInput ?: loaded.source.photoMetadata.diagnosticGpsPresence,snapshot=loaded.source.photoMetadata.diagnosticGpsPresence)
                     loaded.source.rememberOriginalUri(uri.toString())
                     preview = loaded.preview
+                    if (settings?.restoreLastPhoto == true && sha != null) pin = timing.measure(ImportStageTime.PROTECT) {
+                        originals.protect(privateCopy, sha, job)
+                    }
+                    if (editor) trackIdentity(loaded.source, sha, pin, modified)
                     observation.dimensions(loaded.source.originalWidth,loaded.source.originalHeight)
                     observation.memoryStage=dev.filmroom.diagnostics.ImportMemoryStage.COMPLETE
                     phase = ImportPhase.COMPLETE
@@ -416,6 +494,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 } finally {
                     if (!retained) {
                         preview?.recycle()
+                        runCatching { SessionOriginals.release(pin) }
                         File(privateCopy.path+".imprint-time").delete()
                         privateCopy.delete()
                         rawSpool?.let(RawDevelopmentCache::delete)
@@ -483,32 +562,75 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         rawCacheKey: String? = null,
         originalUri: String? = null,
         profileCorrections: Boolean = true,
-    ): LoadedPhoto {
+    ): LoadedPhoto = reopenPrivate(cacheKey, name, previewMaxEdge, rawCacheKey, originalUri, profileCorrections)
+
+    internal suspend fun reopenSession(snapshot: BatchSessionStore.Snapshot, item: BatchSessionStore.Photo,
+        previewMaxEdge: Int, verified: (String) -> Unit = {},
+        observe: (SessionRecoveryInfo) -> Unit = {}): LoadedPhoto {
+        if (!snapshot.authorizes(item)) {
+            observe(SessionRecoveryInfo(original = SessionRecoveryInfo.Original.INVALID_REFERENCE))
+            throw SessionOriginals.Unavailable(SessionRecoveryInfo.Original.INVALID_REFERENCE)
+        }
+        val source = item.source
+        return reopenPrivate(source.id, source.name, previewMaxEdge, source.raw, source.uri,
+            item.parameters.profileCorrections, source, verified, observe)
+    }
+
+    private suspend fun reopenPrivate(cacheKey: String, name: String, previewMaxEdge: Int,
+        rawCacheKey: String?, originalUri: String?, profileCorrections: Boolean,
+        session: BatchSessionStore.Source? = null, verified: (String) -> Unit = {},
+        observe: (SessionRecoveryInfo) -> Unit = {}): LoadedPhoto {
         require(previewMaxEdge in 1..PhotoLimits.MAX_DECODE_EDGE)
         var produced: LoadedPhoto? = null
         var regeneratedRaw: File? = null
         var handedOff = false
         try {
-            val result = withContext(Dispatchers.IO) {
+            awaitSourceRecovery()
+            val result = withContext(Dispatchers.IO + codecs.snapshotRawBatch()) {
                 val job = currentCoroutineContext()
                 job.ensureActive()
-                if (!cacheKey.matches(Regex("source-[A-Za-z0-9]+\\.image"))) {
+                if (!BatchSessionStore.validSource(cacheKey)) {
                     throw PhotoException(PhotoException.Reason.UNREADABLE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_d408527bac5d))
                 }
                 val file = File(sourceDirectory, cacheKey)
-                if (file.canonicalFile.parentFile != sourceDirectory.canonicalFile ||
-                    !file.isFile || file.length() !in 1..PhotoLimits.MAX_COMPRESSED_BYTES) {
+                val opened = session?.let { originals.open(it, job) }
+                opened?.let { verified(it.sha) }
+                if (!SessionOriginals.trustedDirectory(sourceDirectory) ||
+                    !Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) || file.length() !in 1..PhotoLimits.MAX_COMPRESSED_BYTES) {
                     throw PhotoException(PhotoException.Reason.UNREADABLE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b769fd8412bb))
                 }
-                val rawFile = rawCacheKey?.takeIf { it.matches(Regex("(?:raw|heic)-source-[0-9a-fA-F-]{36}\\.rgb")) }?.let { File(sourceDirectory,it) }
-                loadPrivate(file, PhotoLimits.safeDisplayName(name), previewMaxEdge, job, rawFile, allowDecode=false,
-                    profileCorrections=profileCorrections,
-                    onNewRaw={regeneratedRaw=it}).also { it.source.rememberOriginalUri(originalUri); produced = it }
-
+                val raw = rawCacheKey?.takeIf(BatchSessionStore::validSpool)?.let { File(sourceDirectory,it) }
+                val state = when {
+                    raw == null -> SessionRecoveryInfo.Spool.NONE
+                    Files.notExists(raw.toPath(), NOFOLLOW_LINKS) -> SessionRecoveryInfo.Spool.MISSING
+                    !Files.isRegularFile(raw.toPath(), NOFOLLOW_LINKS) || raw.length() == 0L ||
+                        (session?.spoolStamp != null && session.spoolStamp != SessionOriginals.stamp(raw)) ->
+                            SessionRecoveryInfo.Spool.INVALID
+                    raw.name.startsWith("raw-") && !RawDevelopmentCache.hasRecord(raw) ->
+                        SessionRecoveryInfo.Spool.MISSING_RECORD
+                    else -> SessionRecoveryInfo.Spool.PRESENT
+                }
+                if (opened != null) observe(SessionRecoveryInfo(original = opened.original, spool = state))
+                // No need to probe an obviously unusable cached RAW just to decode it again.
+                // Low-level callers retain their existing strict, no-reconstruction behavior.
+                val existing = if (opened != null && state != SessionRecoveryInfo.Spool.PRESENT) null else raw
+                loadPrivate(file, PhotoLimits.safeDisplayName(name), previewMaxEdge, job, existing,
+                    allowDecode = opened != null && raw != null, session = session,
+                    profileCorrections = profileCorrections, onNewRaw = { regeneratedRaw = it }).also {
+                    produced = it
+                    it.source.rememberOriginalUri(originalUri)
+                    if (opened != null) {
+                        trackIdentity(it.source, opened.sha, opened.pin, it.source.imprintTime)
+                        if (regeneratedRaw != null) observe(SessionRecoveryInfo(spool = SessionRecoveryInfo.Spool.REBUILT))
+                    }
+                }
             }
             handedOff = true
             return result
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: SessionOriginals.Unavailable) {
+            observe(SessionRecoveryInfo(original = e.reason))
             throw e
         } catch (e: PhotoException) {
             throw e
@@ -537,6 +659,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         var regeneratedRaw: File? = null
         var handedOff = false
         try {
+            awaitSourceRecovery()
             val rawBatch = codecs.snapshotRawBatch()
             val result = withContext(Dispatchers.IO + rawBatch) {
                 val job = currentCoroutineContext()
@@ -547,8 +670,12 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                     throw PhotoException(PhotoException.Reason.UNREADABLE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b769fd8412bb))
                 }
                 loadPrivate(file, PhotoLimits.safeDisplayName(current.name), previewMaxEdge, job, null, allowDecode=true,
-                    profileCorrections=profileCorrections,
-                    onNewRaw={regeneratedRaw=it}).also { it.source.rememberOriginalUri(current.originalUri); produced = it }
+                    profileCorrections=profileCorrections, savedImprintTime=current.imprintTime,
+                    onNewRaw={regeneratedRaw=it}).also {
+                        produced = it
+                        it.source.rememberOriginalUri(current.originalUri)
+                        trackIdentity(it.source, current.sessionSha, current.sessionPin, it.source.imprintTime)
+                    }
             }
             handedOff = true
             return result
@@ -568,22 +695,49 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         }
     }
 
-    private suspend fun loadPrivate(file:File,name:String,maxEdge:Int,job:CoroutineContext,existingRaw:File?,allowDecode:Boolean=true,profileCorrections:Boolean=true,onInput:suspend (PhotoInputHeader,ImportRoute?)->Unit={_,_->},onNewRaw:(File)->Unit={}):LoadedPhoto {
+    private fun trackIdentity(source: PhotoSource, sha: String?, pin: File?, modified: String?) {
+        source.sessionIdentity(sha, pin, modified)
+        (importContext as? dev.filmroom.FilmroomApplication)?.observeSessionSource(source)
+    }
+
+    private fun readHeader(file: File, job: CoroutineContext): PhotoInputHeader {
         val header=ByteArray(dev.filmroom.io.formats.PhotoHeaders.MAX_PREFIX_BYTES)
         val count=file.inputStream().use { input ->
             var n=0
             while(n<header.size){job.ensureActive();val read=input.read(header,n,header.size-n);if(read<0)break;if(read==0)continue;n+=read}
             n
         }
-        val inputHeader=PhotoInputHeader(header,count)
+        return PhotoInputHeader(header, count)
+    }
+
+    private suspend fun loadPrivate(file: File, name: String, maxEdge: Int, job: CoroutineContext,
+        existingRaw: File?, allowDecode: Boolean = true, profileCorrections: Boolean = true,
+        prefetched: PhotoInputHeader? = null, session: BatchSessionStore.Source? = null,
+        savedImprintTime: String? = session?.imprintTime,
+        importTiming: ImportTiming? = null,
+        onInput: suspend (PhotoInputHeader,ImportRoute?) -> Unit = { _, _ -> },
+        onNewRaw: (File) -> Unit = {}): LoadedPhoto {
+        val inputHeader = prefetched ?: readHeader(file, job)
         onInput(inputHeader,null)
         // Read the original encoded file before HEIC/RAW linearization loses its metadata.
-        val sourceTime=File(file.path+".imprint-time").takeIf{it.isFile && it.length() in 1..64}?.let{runCatching{it.readText()}.getOrNull()}
-        val captureMetadata=PhotoMetadata.read(file).withImprintFallback(sourceTime,"modified")
+        // A recovered original can outlive the cache sidecar, including on subsequent RAW redevelopment.
+        val sourceTime = savedImprintTime?.takeIf { PhotoMetadata.parseImprintDate(it) != null }
+            ?: File(file.path+".imprint-time").takeIf{ Files.isRegularFile(it.toPath(), NOFOLLOW_LINKS) && it.length() in 1..64 }?.let{runCatching{it.readText()}.getOrNull()}
+        fun readMetadata() = PhotoMetadata.read(file, inputHeader.isCanonCr3).withImprintFallback(sourceTime, "modified")
+        val captureMetadata = importTiming?.measure(ImportStageTime.METADATA) { readMetadata() } ?: readMetadata()
         val adapter=inputAdapters.select(inputHeader)
         val route=when(adapter){is RasterInputAdapter->ImportRoute.RASTER;is RawInputAdapter->ImportRoute.RAW;is HeicInputAdapter->ImportRoute.HEIC;else->ImportRoute.OTHER}
         onInput(inputHeader,route)
+        if (session != null) {
+            val paired = when (adapter) {
+                is RawInputAdapter -> session.raw?.startsWith("raw-source-") == true
+                is HeicInputAdapter -> session.raw?.startsWith("heic-source-") == true
+                else -> session.raw == null
+            }
+            if (!paired) throw SessionOriginals.Unavailable(SessionRecoveryInfo.Original.INVALID_REFERENCE)
+        }
         return adapter.load(PhotoImportRequest(file,name,maxEdge,job,existingRaw,allowDecode,onNewRaw,sourceDirectory,captureMetadata,profileCorrections),inputHeader)
+            .also { it.source.imprintTime = sourceTime }
     }
 
     /** Returns a NEW owned spool for standard output. Original linear-source callers may borrow linearFile separately. */
@@ -731,6 +885,11 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
 
     /** Call only when no worker still reads this source. Does not recycle any bitmap. */
     fun discard(source: PhotoSource) {
+        // The switch may have been enabled after this source was loaded.
+        if (source.sessionPin == null && source.localFile.parentFile == sourceDirectory &&
+            BatchSessionStore.validSource(source.cacheKey)) {
+            source.sessionPin = File(File(importContext.noBackupFilesDir, SessionOriginals.DIRECTORY), source.cacheKey)
+        }
         try{source.clearLinearPreview()}finally{source.discardWhenUnused()}
     }
 
@@ -1128,18 +1287,6 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             CleanupOutcome.UNRESOLVED
         }
     }
-
-    private fun queryName(uri: Uri): String = runCatching {
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) PhotoLimits.safeDisplayName(cursor.getString(0)) else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b50017ae47e)
-        } ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b50017ae47e)
-    }.getOrDefault(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b50017ae47e))
-
-    private fun querySizeHint(uri: Uri): Long? = runCatching {
-        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0).takeIf { it >= 0 } else null
-        }
-    }.getOrNull()
 
     internal class CancellationOutputStream(private val raw:OutputStream, private val job: CoroutineContext) :
         FilterOutputStream(raw.buffered(256*1024)), PhotoMetadataContainer.TransferSink {

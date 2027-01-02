@@ -777,7 +777,7 @@
     <string name="lensfun_tca_applied" formatted="false">一致するレンズプロファイルの色収差補正を適用しました。</string>
     <string name="lensfun_tca_not_applied" formatted="false">一致するレンズプロファイルが見つかりましたが、色収差補正を適用できませんでした。</string>
     <string name="raw_restore_retry_title" formatted="false">写真をまだ復元できません</string>
-    <string name="raw_restore_retry_message" formatted="false">元の写真は保持されています。空き容量とメモリを確認してから再試行するか、後でもう一度お試しください。</string>
+    <string name="raw_restore_retry_message" formatted="false">編集内容は保存されています。空き容量、メモリ、元の写真へのアクセス権を確認して再試行してください。元の写真が見つからない場合は、後で同じ写真を選び直せます。</string>
     <string name="raw_restore_retry_action" formatted="false">再試行</string>
     <string name="raw_restore_later_action" formatted="false">後で</string>
     <string name="embedded_lens_distortion_not_applied" formatted="false">埋め込みのレンズ歪曲補正パラメーターを検出しましたが、適用していません。歪曲が残る場合があります。</string>

@@ -42,6 +42,7 @@
 #include "dng_pixel_buffer.h"
 #include "dng_reference.h"
 #include "dng_render.h"
+#include <chrono>
 #include "dng_resample.h"
 #include "dng_safe_arithmetic.h"
 #include "dng_simple_image.h"
@@ -2190,7 +2191,14 @@ thread_local uint32 gActiveDirectTid = 0;
 // compact contiguous strip of final oriented output rows (~1-2.5 MiB on 50MP,
 // <=128 KiB under tight memory budgets) and flushes with one sequential pwrite64,
 // eliminating page-fault storms, DTLB thrashing on FlipD portraits, and munmap shootdowns.
+using DecodeClock = std::chrono::steady_clock;
+
+static uint64_t DecodeMicros(DecodeClock::time_point start, DecodeClock::time_point end) {
+	return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+}
+
 class DirectPwriteImage final : public dng_image {
+	std::atomic<uint64_t> fWriteUs{0};
 public:
 	struct StripGuard {
 		DirectPwriteImage &img;
@@ -2253,13 +2261,18 @@ public:
 		gActiveDirectTid = tid;
 	}
 
+	uint64_t SlabWriteUs() const { return fWriteUs.load(std::memory_order_relaxed); }
+
 	void FlushStrip(uint32 tid) {
 		gActiveDirectImage = nullptr;
 		const StripSlot &slot = fSlots[tid];
 		if (slot.lines == 0) return;
 		const size_t bytes = (size_t) slot.lines * fOutW * 12;
 		const uint64_t offset = (uint64_t) slot.outRowBase * fOutW * 12;
+		const auto start = DecodeClock::now();
 		WriteAll(fFd, reinterpret_cast<const uint8_t *>(slot.slab.data()), bytes, offset, fNoSpace);
+		// Sum across workers. This overlaps rendering, and can exceed wall time.
+		fWriteUs.fetch_add(DecodeMicros(start, DecodeClock::now()), std::memory_order_relaxed);
 	}
 
 	void AbortStrip() {
@@ -2522,6 +2535,7 @@ public:
 	void SetApplyProfileCorrections(bool apply) { fApplyProfileCorrections = apply; }
 	void SetRenderThreads(uint32 threads) { fThreads = std::clamp<uint32>(threads, 1, kMaxMPThreads); }
 
+	uint64_t GainUs() const { return fGainUs; }
 	void ArmLensfun(const FilmLensfunHooks *hooks) { fLensfun = hooks; }
 
 	void ArmDirectOutput(int outFd, uint32 outW, uint32 outH, const dng_orientation &orientation,
@@ -2575,7 +2589,13 @@ public:
 				}
 			}
 		}
-		if (image.Get() && list.Count() >= 2 && BayerGainTask::ApplyList(*this, list, negative, image)) return;
+		if (image.Get() && list.Count() >= 2) {
+			const auto start = DecodeClock::now();
+			if (BayerGainTask::ApplyList(*this, list, negative, image)) {
+				fGainUs += DecodeMicros(start, DecodeClock::now());
+				return;
+			}
+		}
 		dng_host::ApplyOpcodeList(list, negative, image);
 		// BuildStage3Image invokes ApplyOpcodeList on fStage3Image immediately
 		// after demosaicing and releasing fStage2Image.
@@ -3006,6 +3026,7 @@ private:
 	const dng_image *fDirectImage = nullptr;
 	DirectPwriteImage *fDirectPwrite = nullptr;
 	FilmNegative *fDirectNegative = nullptr;
+	uint64_t fGainUs = 0;
 	std::atomic<bool> fDirectNoSpace{false};
 	std::atomic<bool> fPoolBusy{false};
 	std::mutex fPoolMutex;
@@ -3319,7 +3340,13 @@ struct DirectOutputGuard {
 
 }  // namespace
 
+// Private to the opened handle. Keep the existing FilmDngInfo ABI intact.
+struct FilmDngTiming {
+	uint64_t readUs, linearizeUs, developUs, renderUs, outputUs, gainUs, slabWriteUs, direct;
+};
+
 struct FilmDngHandle {
+	FilmDngTiming timing{};
 	BudgetAllocator allocator;
 	CancelSniffer sniffer;
 	FilmHost host;
@@ -3406,13 +3433,24 @@ int32_t DecodeOpenedHandle(FilmDngHandle &h, int outFd, const char *scratchDir,
 
 		dng_stream &stream = h.input->Stream();
 		h.host.ArmLensfun(h.applyProfileCorrections ? lensfun : nullptr);
+		auto last = DecodeClock::now();
+		const auto lap = [&last]() {
+			const auto now = DecodeClock::now();
+			const auto us = DecodeMicros(last, now);
+			last = now;
+			return us;
+		};
 		h.negative->ReadStage1Image(h.host, stream, h.info);
 		h.negative->ClearRawImage();
 		// Release the input mmap as soon as Stage 1 pixels have been read.
 		h.input.reset();
+		h.timing.readUs = lap();
 		h.negative->BuildStage2Image(h.host);
 		h.negative->ClearStage1Image();
+		h.timing.linearizeUs = lap();
 		h.negative->BuildStage3Image(h.host);
+		h.timing.developUs = lap();
+		h.timing.gainUs = h.host.GainUs();
 		h.host.ArmLensfun(nullptr);
 		h.negative->ClearTransparencyMask();
 		StripProfileToneCurves(*h.negative);
@@ -3445,12 +3483,16 @@ int32_t DecodeOpenedHandle(FilmDngHandle &h, int outFd, const char *scratchDir,
 		h.negative.Reset();  // release stage 3 before any fallback write
 
 		if (h.host.DirectOutputUsed(image.Get())) {
+			h.timing.direct = 1;
+			h.timing.slabWriteUs = static_cast<DirectPwriteImage *>(image.Get())->SlabWriteUs();
 			image.Reset();
+			h.timing.renderUs = lap();
 			out->heap_peak_bytes = h.allocator.heapPeak();
 			out->disk_peak_bytes = h.allocator.diskPeak();
 			return kOk;
 		}
 
+		h.timing.renderUs = lap();
 		image->Rotate(orientation);
 		const dng_rect bounds = image->Bounds();
 		if ((uint32_t) bounds.W() != out->width || (uint32_t) bounds.H() != out->height) {
@@ -3488,6 +3530,7 @@ int32_t DecodeOpenedHandle(FilmDngHandle &h, int outFd, const char *scratchDir,
 			WriteAll(outFd, rgb.data(), (size_t) w * rows * 12,
 					 (uint64_t) (y - bounds.t) * w * 12, &noSpaceWrite);
 		}
+		h.timing.outputUs = lap();
 		out->heap_peak_bytes = h.allocator.heapPeak();
 		out->disk_peak_bytes = h.allocator.diskPeak();
 		return kOk;
@@ -3572,6 +3615,10 @@ FILM_EXPORT int32_t film_dng_sdk_decode_opened(FilmDngHandle *handle, int out_fd
 											   FilmDngInfo *out) {
 	if (!handle || out_fd < 0 || !scratch_dir || !out) return kInternal;
 	return DecodeOpenedHandle(*handle, out_fd, scratch_dir, heap_budget, disk_budget, cancel, lensfun, out);
+}
+
+FILM_EXPORT void film_dng_sdk_timing(const FilmDngHandle *handle, FilmDngTiming *out) {
+	if (handle && out) *out = handle->timing;
 }
 
 FILM_EXPORT void film_dng_sdk_close(FilmDngHandle *handle) {

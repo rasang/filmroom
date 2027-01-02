@@ -272,6 +272,18 @@ pub struct DetailPerformance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reused_rows: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_hit_pixels: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_evictions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_log_evictions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_hit_pixels: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_cache_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_log_cache_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub linear_tiles_restored: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spectral_hits: Option<u64>,

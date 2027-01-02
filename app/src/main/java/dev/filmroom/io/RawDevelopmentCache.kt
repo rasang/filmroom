@@ -21,11 +21,15 @@ internal object RawDevelopmentCache {
 
     fun recordFile(raw: File): File = File(raw.path + SUFFIX)
 
+    fun hasRecord(raw: File): Boolean {
+        val record = recordFile(raw)
+        return Files.isRegularFile(record.toPath(), NOFOLLOW_LINKS) && record.length() in 1..MAX_RECORD_BYTES
+    }
+
     fun matches(raw: File, source: File, metadata: RawMetadata): Boolean {
         val policy = metadata.developmentPolicy ?: return false
         val record = recordFile(raw)
-        if (!Files.isRegularFile(record.toPath(), NOFOLLOW_LINKS)
-            || record.length() !in 1..MAX_RECORD_BYTES || raw.length() != metadata.bytes) return false
+        if (!hasRecord(raw) || raw.length() != metadata.bytes) return false
         return runCatching {
             val buffer = ByteBuffer.allocate((MAX_RECORD_BYTES + 1).toInt())
             FileChannel.open(record.toPath(), READ, NOFOLLOW_LINKS).use { channel ->

@@ -45,10 +45,20 @@ internal class ExportAttemptTiming(
     private var worker:Long?=null
     private var pending:Long?=null
     private val times=linkedMapOf<ExportStageTime,Double>()
+    private var render:LongRange?=null
+    private var save:LongRange?=null
+    private var history:LongRange?=null
     fun mark()=now()
     @Synchronized fun elapsed(field:ExportStageTime,start:Long,end:Long=now()) {
         val ms=(end-start)/1_000_000.0
-        if(ms in 0.0..604_800_000.0)times[field]=ms
+        if(ms !in 0.0..604_800_000.0)return
+        times[field]=ms
+        when(field) {
+            ExportStageTime.RENDER -> render=start..end
+            ExportStageTime.SAVE -> save=start..end
+            ExportStageTime.REMAINING_PREVIEW -> history=start..end
+            else -> Unit
+        }
     }
     fun captured() {
         val at=now()
@@ -76,6 +86,16 @@ internal class ExportAttemptTiming(
     }
     @Synchronized fun finish(done:Boolean):SafeInfo {
         clickNanos?.let { elapsed(if(done) ExportStageTime.USER_DONE else ExportStageTime.USER_STOP,it) }
+        history?.let { preview ->
+            // Report concurrency explicitly. Durations are not additive,
+            // and recovered/short attempts must not invent a missing stage.
+            fun overlap(field:ExportStageTime,window:LongRange) {
+                val start=maxOf(window.first,preview.first)
+                elapsed(field,start,maxOf(start,minOf(window.last,preview.last)))
+            }
+            render?.let{overlap(ExportStageTime.HISTORY_RENDER,it)}
+            save?.let{overlap(ExportStageTime.HISTORY_SAVE,it)}
+        }
         return SafeInfo(exportStageTimes=times.toMap())
     }
 
@@ -556,6 +576,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
         var reusedBackend:dev.filmroom.diagnostics.GpuBackend?=null
         var cacheTicket:EncodedPayloadCache.Ticket?=null
         var coldDigest:Deferred<String?>?=null
+        var sourceHashScope=0L
         var historyPreview:Deferred<Boolean>?=null
         suspend fun drainReaders()=withContext(NonCancellable) {
             coldDigest?.cancelAndJoin()
@@ -580,7 +601,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 return
             }
             trace=Diagnostics.begin(Operation.EXPORT_ATTEMPT,diagnosticContext.enrich(SafeInfo(width=renderWidth,height=renderHeight)))
-            previewAttempt?.let{negativeDiagnostics=NegativePreviewDiagnostics(dir,it)}
+            previewAttempt?.let{negativeDiagnostics=NegativePreviewDiagnostics(dir,it,diagnosticContext.attempt,initial.outputWidth,initial.outputHeight)}
             if(initial.liveEffect!=null) {
                 liveProcessing.recover(context)
             }
@@ -649,16 +670,28 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 val large=sourceSnapshot.length()>=EncodedSourceHash.LARGE_SOURCE_BYTES
                 val cold=presentation!=null && large && !encodedCache.mayMatch(presentation)
                 val version=if(presentation!=null)SourceVersion.capture(sourceSnapshot) else null
+                // Share only a direct, immutable linear input with this attempt's
+                // native checkpoint. A resize/decode/pre-imaging spool is a different
+                // byte stream. Old APIs and coarse timestamps keep both proofs.
+                if(large && version!=null && initial.inputKind=="LINEAR" && preImaging==null &&
+                    processing is NativeExportProcessing && version.bytes==initial.width.toLong()*initial.height*12) {
+                    sourceHashScope=optionalCache {
+                        NativeFilmBridge.nativeBeginExportHash(sourceSnapshot.absolutePath,version.bytes)
+                    } ?: 0L
+                }
                 val initialKey=if(cold)ExportSnapshotCopy.fileKey(sourceSnapshot) else null
                 val initialTime=if(cold)sourceSnapshot.lastModified() else 0L
                 // Only a trustworthy change stamp can prove that the bytes
                 // hashed in parallel are the bytes actually rendered. On
                 // coarse providers take the first digest *before* rendering.
+                fun startColdHash()=CoroutineScope(cacheJob).async(Dispatchers.IO) {
+                    val worker=currentCoroutineContext()
+                    optionalCache { validatedDigest(worker) }
+                }
                 val eagerDigest=if(cold && version!=null) {
-                    coldDigest=CoroutineScope(cacheJob).async(Dispatchers.IO) {
-                        val worker=currentCoroutineContext()
-                        optionalCache { validatedDigest(worker) }
-                    }
+                    // The native checkpoint already streams all bytes while
+                    // rendering. Read its verified result after the render.
+                    if(sourceHashScope==0L)coldDigest=startColdHash()
                     null
                 } else optionalCache { if(presentation!=null)validatedDigest(cacheJob) else null }
                 val lookupDigest=if(cold)null else eagerDigest
@@ -772,7 +805,22 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         }
                     }
                 }else input
+                val historyWindow = HistoryPreviewWindow(!needsPreRenderPreview && !ultraHdr && !hasPresentation)
                 val onNativeProgress:(EngineProgress)->Unit={p->
+                    // Only after native work has acquired its slot. Starting
+                    // at encoder entry contends with the first full-source JPEG.
+                    if(historyWindow.claim(p.display.displayStage)) {
+                        historyPreview=CoroutineScope(cacheJob).async(Dispatchers.IO) {
+                            if(!historyWindow.start())return@async false
+                            optionalCache {
+                                val started=timing.mark()
+                                RawSourcePreviewStore.tryComplete(dir,initial,sourceSnapshot,linearSnapshot,
+                                    NativeWorkReservations.snapshot(context)).also {
+                                    if(it)timing.elapsed(ExportStageTime.REMAINING_PREVIEW,started)
+                                }
+                            }==true
+                        }
+                    }
                     if(!previewAttempted && p.display.stage==6 && p.scanPreview!=null && previewAttempt!=null){
                         previewAttempted=true
                         val scanStarted=timing.mark()
@@ -783,26 +831,16 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     }
                     progress(p.display,fromNative=true)
                 }
-                output=timing.measure(ExportStageTime.RENDER) {
+                output=try { timing.measure(ExportStageTime.RENDER) {
                     if(generatedHdr && !separateHdrRender)processing.renderHdr(nativeInput,renderWidth,renderHeight,initial.parameters,dir,diskReserve(),pre?.let{PreImagingInput.nativeJson(it,input)},true,onNativeProgress)
                     else if(pre==null)processing.renderReserved(nativeInput,initial.width,initial.height,initial.parameters,dir,diskReserve(),onNativeProgress)
                     else processing.renderPreImaging(nativeInput,pre.outputWidth,pre.outputHeight,initial.parameters,dir,diskReserve(),PreImagingInput.nativeJson(pre,input),onNativeProgress)
-                }
+                } } finally { historyWindow.close() }
+                if(cold && sourceHashScope!=0L)coldDigest=startColdHash()
                 if(separateHdrRender)companionInput=nativeInput
                 }
-                // Use spare capacity during ordinary encoding. The worker owns
-                // both readers until commit or cancellation and never queues
-                // behind (or evicts) a foreground native operation.
-                if(!needsPreRenderPreview && !ultraHdr && !hasPresentation) {
-                    historyPreview=CoroutineScope(cacheJob).async(Dispatchers.IO) {
-                        optionalCache {
-                            val started=timing.mark()
-                            RawSourcePreviewStore.tryComplete(dir,initial,sourceSnapshot,linearSnapshot,NativeWorkReservations.snapshot(context)).also {
-                                if(it)timing.elapsed(ExportStageTime.REMAINING_PREVIEW,started)
-                            }
-                        }==true
-                    }
-                }
+                // A short render, replay, or refused overlap uses the retained
+                // snapshot after publication. Never start cold work at encode.
                 val hasComposition=reusedPayload==null && hasPresentation
                 val tailSteps=buildList {
                     if(separateHdrRender)add("hdr")
@@ -1012,8 +1050,12 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 // A terminal job may lose its snapshot during startup cleanup.
                 // Finish the retained source before publishing that state.
                 val history=historyPreview
-                history?.join()
-                if(history==null || history.isCancelled || !history.await())populateDeferredSourcePreview(dir, initial, timing)
+                if(initial.liveEffect==null && maxOf(initial.sourceWidth,initial.sourceHeight)>480) {
+                    timing.measure(ExportStageTime.HISTORY_TAIL) {
+                        history?.join()
+                        if(history==null || history.isCancelled || !history.await())populateDeferredSourcePreview(dir, initial, timing)
+                    }
+                }
                 synchronized(activeLock) { update{it.copy(state=ExportJobState.COMPLETED)} }
                 outcome=Outcome.SUCCESS
                 timing.completed()
@@ -1059,7 +1101,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
         })}}
         catch(t:OutOfMemoryError){negativeDiagnostics?.jobTerminal();ScanPreviewStore.clear(dir);ExportPresentationStore.clear(context,id);update{it.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_84d1e185592a),messageUi=UiMessage.of(R.string.text_84d1e185592a))}}
         finally {
-            drainReaders()
+            try { drainReaders() } finally {
+                if(sourceHashScope!=0L)runCatching { NativeFilmBridge.nativeEndExportHash(sourceHashScope) }
+            }
             trace?.let{Diagnostics.end(it,outcome,diagnosticContext.enrich(timing.finish(outcome==Outcome.SUCCESS)))}
             negativeDiagnostics?.jobTerminal();reservedBytes.set(0);store.interruptedInMemory(id);withContext(NonCancellable+Dispatchers.IO){deleteAttemptScratch(dir, output);framedOutput?.let(::trashOrDelete);sdrSource?.let(::trashOrDelete);deleteAttemptScratch(dir, extendedOutput);hdrFramedOutput?.let(::trashOrDelete);preImagingInput?.let(::trashOrDelete);reusedPayload?.let(::trashOrDelete);cacheTicket?.close();pngCacheStream?.close()}}
     }

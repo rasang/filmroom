@@ -15,18 +15,33 @@ internal class NegativePreviewTerminalGate {
             if(cancelled)return NegativePreviewOutcome.CANCELLED
             if(!jobTerminal)return null // exact producer may not exist until final density harvest
             val observed=statuses.filterNotNull()
-            if(observed.isEmpty() || observed.any{it=="pending" || it !in setOf("ready","skipped_budget","failed","cancelled","not_applicable")})return null
+            if(observed.isEmpty() || observed.any{it=="pending" || NegativeProducerStatus.fromFile(it)==null})return null
             if(observed.all{it=="not_applicable"})return NegativePreviewOutcome.NOT_APPLICABLE
             if(observed.any{it=="failed" || it=="ready"})return NegativePreviewOutcome.FAILURE // ready without valid image
-            if(observed.any{it=="skipped_budget"})return NegativePreviewOutcome.BUDGET_SKIP
+            if(observed.any{it.startsWith("skipped_")})return NegativePreviewOutcome.BUDGET_SKIP
             return NegativePreviewOutcome.CANCELLED
         }
     }
 }
-internal class NegativePreviewDiagnostics(private val dir:File,private val token:String) {
+/** Collect both producer states and readiness while the same attempt owns
+ * the directory. No file may be consulted after cleanup has started. */
+internal data class NegativeObservation(val ready:Boolean,val statuses:List<String?>) {
+    companion object {
+        fun capture(dir:File,token:String,
+            selected:()->Boolean={NegativePreviewStore.select(dir)!=null}):NegativeObservation? {
+            if(ScanPreviewStore.token(dir)!=token)return null
+            val statuses=NegativePreviewStore.producerStatuses(dir,token)
+            val ready=selected()
+            if(ScanPreviewStore.token(dir)!=token)return null
+            return NegativeObservation(ready,statuses)
+        }
+    }
+}
+internal class NegativePreviewDiagnostics(private val dir:File,private val token:String,
+    private val attempt:Long,private val width:Int,private val height:Int) {
+    init { synchronized(draws) { draws[token] = Draw(attempt) } }
     private val gate=NegativePreviewTerminalGate()
     private val terminal=AtomicBoolean(false)
-    private val cancelled=AtomicBoolean(false)
     private val done=AtomicBoolean(false)
     private val watcher=scope.launch {
         // Reuse the optional producer's existing grace; never wait on export completion.
@@ -38,31 +53,49 @@ internal class NegativePreviewDiagnostics(private val dir:File,private val token
         }
         // A stalled/pending producer is unknown, not an invented failure.
     }
-    private fun observe()=runCatching {
-        val current=ScanPreviewStore.token(dir)==token
-        val ready=current && NegativePreviewStore.select(dir)!=null
-        val result=NegativePreviewTerminalGate.resolve(ready,if(current)NegativePreviewStore.producerStatuses(dir,token)else emptyList(),terminal.get(),cancelled.get()) ?: return@runCatching
-        emit(result)
-    }
-    private fun emit(value:NegativePreviewOutcome) {
+    private fun observe(cancel:Boolean=false) {
+        if(done.get())return
+        val snapshot=runCatching{NegativeObservation.capture(dir,token)}.getOrNull()
+            ?: if(cancel)NegativeObservation(false,emptyList()) else return
+        val value=NegativePreviewTerminalGate.resolve(snapshot.ready,snapshot.statuses,terminal.get(),cancel) ?: return
         val result=gate.claim(value) ?: return
         done.set(true)
-        val id=Diagnostics.begin(Operation.PREVIEW_PRESENTATION,SafeInfo(negativePreviewOutcome=result))
-        Diagnostics.end(id,when(result){NegativePreviewOutcome.CANCELLED->Outcome.CANCELLED;NegativePreviewOutcome.FAILURE->Outcome.FAILED;else->Outcome.SUCCESS})
+        // Claim synchronously before the queue can clear or reuse this job directory.
+        // Only the journal write is asynchronous.
+        val details=NegativePreviewDetails(NegativeProducerStatus.fromFile(snapshot.statuses.getOrNull(0)),
+            NegativeProducerStatus.fromFile(snapshot.statuses.getOrNull(1)))
+        scope.launch {
+            val id=Diagnostics.begin(Operation.PREVIEW_PRESENTATION,SafeInfo(negativePreviewOutcome=result,
+                negativePreviewDetails=details,exportAttempt=attempt,width=width,height=height))
+            Diagnostics.end(id,when(result){NegativePreviewOutcome.CANCELLED->Outcome.CANCELLED;NegativePreviewOutcome.FAILURE->Outcome.FAILED;else->Outcome.SUCCESS})
+        }
     }
-    fun jobTerminal(){
+    fun jobTerminal() {
         terminal.set(true)
-        val result=runCatching {
-            if(ScanPreviewStore.token(dir)!=token)null else NegativePreviewTerminalGate.resolve(
-                NegativePreviewStore.select(dir)!=null,NegativePreviewStore.producerStatuses(dir,token),true,cancelled.get())
-        }.getOrNull()
-        if(result!=null)scope.launch{emit(result)}
+        observe()
     }
-    /** Capture success before caller clears files; no new filesystem writes on caller thread. */
-    fun cancel() {
-        val ready=runCatching{ScanPreviewStore.token(dir)==token && NegativePreviewStore.select(dir)!=null}.getOrDefault(false)
-        cancelled.set(true);terminal.set(true)
-        scope.launch{emit(if(ready)NegativePreviewOutcome.SUCCESS else NegativePreviewOutcome.CANCELLED)}
+    fun cancel() = observe(cancel=true)
+    companion object {
+        private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+        private class Draw(val attempt:Long,val seen:MutableSet<NegativeFrame> = mutableSetOf())
+        private val draws=object:LinkedHashMap<String,Draw>(256,.75f,true) {
+            override fun removeEldestEntry(eldest:MutableMap.MutableEntry<String,Draw>?)=size>256
+        }
+        /** Positive evidence from onDraw only. File readiness, decoding and
+         * the first zero-alpha fade frame do not prove a visible preview. */
+        fun drawn(token:String,file:File) {
+            val frame=when(file.name){
+                "negative-preview-early-$token.png" -> NegativeFrame.EARLY
+                "negative-preview-$token.png" -> NegativeFrame.EXACT
+                "negative-preview.png" -> NegativeFrame.LEGACY
+                else -> return
+            }
+            val attempt=synchronized(draws) { draws[token]?.takeIf{it.seen.add(frame)}?.attempt } ?: return
+            scope.launch {
+                val id=Diagnostics.begin(Operation.PREVIEW_PRESENTATION,SafeInfo(
+                    exportAttempt=attempt,negativePreviewDetails=NegativePreviewDetails(drawn=frame)))
+                Diagnostics.end(id,Outcome.SUCCESS)
+            }
+        }
     }
-    companion object {private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)}
 }

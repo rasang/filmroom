@@ -28,6 +28,17 @@ class NativeMemoryPolicyTest {
   assertEquals(1024,staged(memory(4096*P.MIB,7168)))
   assertEquals(416,staged(memory(1664*P.MIB)))
  }
+ @Test fun compactTierRequiresNegotiationAndKeepsFourfoldHeadroom(){
+  val memory=NativeMemorySnapshot((2539+256)*P.MIB,256*P.MIB,false,8192*P.MIB)
+  assertEquals(512,P.chooseZoomBudgetMiB(memory,staged=true))
+  assertEquals(512,P.chooseZoomBudgetMiB(memory,compact=true))
+  assertEquals(624,P.chooseZoomBudgetMiB(memory,staged=true,compact=true))
+  assertEquals(512,P.chooseZoomBudgetMiB(memory.copy(availableBytes=(2496+256)*P.MIB-1),true,true))
+  assertEquals(624,P.chooseZoomBudgetMiB(memory.copy(availableBytes=(2496+256)*P.MIB),true,true))
+  assertEquals(640,P.chooseZoomBudgetMiB(memory.copy(availableBytes=(2560+256)*P.MIB),true,true))
+  assertEquals(512,P.chooseZoomBudgetMiB(memory.copy(lowRamDevice=true),true,true))
+  assertNull(P.chooseZoomBudgetMiB(memory.copy(lowMemory=true),true,true))
+ }
  @Test fun zoomRequiresDeviceCapacityAndFourfoldAvailableHeadroom(){
   fun memory(extra:Long,ram:Long=8192)=NativeMemorySnapshot((extra+256)*P.MIB,256*P.MIB,false,ram*P.MIB)
   assertEquals(512,P.chooseZoomBudgetMiB(memory(3071)))
@@ -50,7 +61,7 @@ class NativeMemoryPolicyTest {
  @Test fun largerEnvelopesOnlyApplyToMaximumZoomAndSurviveDiagnostics(){
   assertFalse(P.zoomFrameFloorFits(3072,3072,768))
   assertTrue(P.zoomFrameFloorFits(3072,3072,1024))
-  for(budget in (640..768 step 16).toList()+1024){
+  for(budget in (624..768 step 16).toList()+1024){
    assertTrue(P.validRefinementBudget(budget,3072))
    assertFalse(P.validRefinementBudget(budget,2048))
    assertFalse(P.validRefinementBudget(budget,1536))
@@ -60,7 +71,7 @@ class NativeMemoryPolicyTest {
    assertTrue(P.zoomFrameFloorFits(3072,2304,budget))
    assertTrue(P.zoomFrameFloorFits(2048,3072,budget))
   }
-  for(budget in listOf(127,513,624,639,641,735,767,769,784,1008,1023,1025)){
+  for(budget in listOf(127,513,608,623,625,639,641,735,767,769,784,1008,1023,1025)){
    assertFalse(P.validRefinementBudget(budget,3072))
    assertFalse(SafeInfo(memoryBudgetMiB=budget).fields().containsKey("memoryBudgetMiB"))
   }

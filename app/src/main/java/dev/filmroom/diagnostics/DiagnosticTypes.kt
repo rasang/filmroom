@@ -6,6 +6,32 @@ import dev.filmroom.engine.PreviewStageCacheOwner
 /** No arbitrary messages, exceptions, filenames, URIs, or string key/value maps. */
 enum class Operation { FINAL_PREVIEW, SESSION, RESTORE, IMPORT, PREVIEW_RENDER, PREVIEW_PRESENTATION, ORIGINAL_SPOOL, EXPORT_PLAN, EXPORT_RENDER, EXPORT_ENCODE, SHARE_DIAGNOSTICS, CLEANUP, ARCHIVED_PHOTO_ACCESS, RECIPE, BACKUP, HOME_MOTION, EXPORT_ATTEMPT }
 enum class Stage { START, IMPORT_INPUT, DECODE_HEADER, DECODE_STRIPE, NATIVE_ENTER, NATIVE_PROGRESS, NATIVE_EXIT, ENCODE_START, ENCODE_PROGRESS, MEDIA_INSERTED, MEDIA_COMMITTED, CANCEL_REQUESTED, CLEANUP, ERROR, PREVIOUS_UNFINISHED, END }
+enum class NegativeProducerStatus {
+    PENDING, READY, SKIPPED_BUDGET, SKIPPED_GRID, SKIPPED_DISK, SKIPPED_BUSY, SKIPPED_KERNEL,
+    FAILED, CANCELLED, NOT_APPLICABLE;
+    companion object {
+        fun fromFile(value:String?) = entries.firstOrNull { it.name.lowercase()==value }
+    }
+}
+enum class NegativeFrame { EARLY, EXACT, LEGACY }
+data class NegativePreviewDetails(
+    val early:NegativeProducerStatus?=null,
+    val exact:NegativeProducerStatus?=null,
+    val drawn:NegativeFrame?=null
+) {
+    fun fields()=buildMap {
+        early?.let{put("negativePreviewEarly",it.name)}
+        exact?.let{put("negativePreviewExact",it.name)}
+        drawn?.let{put("negativePreviewDrawn",it.name)}
+    }
+    companion object {
+        fun parse(fields:Map<String,String>)=NegativePreviewDetails(
+            NegativeProducerStatus.entries.firstOrNull{it.name==fields["negativePreviewEarly"]},
+            NegativeProducerStatus.entries.firstOrNull{it.name==fields["negativePreviewExact"]},
+            NegativeFrame.entries.firstOrNull{it.name==fields["negativePreviewDrawn"]}
+        ).takeIf{it.early!=null || it.exact!=null || it.drawn!=null}
+    }
+}
 enum class NegativePreviewOutcome { SUCCESS, BUDGET_SKIP, FAILURE, CANCELLED, NOT_APPLICABLE }
 enum class Outcome { SUCCESS, CANCELLED, FAILED, ABANDONED }
 enum class ErrorCode { GPU_COMPLETION_UNCERTAIN, ENGINE_UNAVAILABLE, INVALID_ARGUMENT, UNSUPPORTED_FORMAT, DECODE_FAILED, MEMORY_LIMIT, DISK_SPACE, RENDER_FAILED, ENCODE_FAILED, PERMISSION_LOST, CLEANUP_UNCERTAIN, CANCELLED, PREVIOUS_TERMINATION_UNCERTAIN, UNKNOWN, BACKUP_LINK_MISSING, BACKUP_MEDIA_MISSING, BACKUP_MEDIA_IDENTITY_MISMATCH }
@@ -185,6 +211,7 @@ data class SafeInfo(
     val previewFailureReason: PreviewFailureReason? = null,
     val previewCleanupExceptionType: PreviewExceptionType? = null,
     val negativePreviewOutcome: NegativePreviewOutcome? = null,
+    val negativePreviewDetails: NegativePreviewDetails? = null,
     val previewPreparationMs: Long? = null, val previewAllocationMs: Long? = null, val previewJniWallMs: Long? = null,
     // Per-request constructor work and current bounded retained-cache bytes.
     val preparedPipelinePrepareMs:Long? = null,
@@ -330,6 +357,7 @@ data class SafeInfo(
     val rawTechnical: RawTechnicalInfo? = null,
     val codecDetail: CodecDiagnosticDetail? = null,
     val importDiagnostic: ImportDiagnosticInfo? = null,
+    val sessionRecovery: SessionRecoveryInfo? = null,
     val metadataIssues: List<MetadataIssue> = emptyList(),
     val metadataPhase: MetadataIssuePhase? = null,
     val gps: GpsDiagnosticInfo? = null,
@@ -394,6 +422,7 @@ data class SafeInfo(
         previewFailureReason?.let { put("previewFailureReason",it.name) }
         previewCleanupExceptionType?.let { put("previewCleanupExceptionType",it.name) }
         negativePreviewOutcome?.let{put("negativePreviewOutcome",it.name)}
+        negativePreviewDetails?.let{putAll(it.fields())}
         integer("preparedPipelinePrepareMs", preparedPipelinePrepareMs, 604_800_000)
         integer("preparedFrontHits", preparedFrontHits, 1_800_000_000)
         integer("preparedFrontMisses", preparedFrontMisses, 1_800_000_000)
@@ -578,6 +607,7 @@ data class SafeInfo(
         rawTechnical?.let { putAll(it.fields()) }
         codecDetail?.let { putAll(it.fields()) }
         importDiagnostic?.let { putAll(it.fields()) }
+        sessionRecovery?.let { putAll(it.fields()) }
         gps?.let{putAll(it.fields())}
         captureTimeBasis?.let{put("captureTimeBasis",it.name)}
         MetadataIssues.encode(metadataIssues).takeIf{it.isNotEmpty()}?.let{put("metadataIssues",it);metadataPhase?.let{phase->put("metadataPhase",phase.name)}}
@@ -598,6 +628,7 @@ data class SafeInfo(
             rawTechnical = RawTechnicalInfo.fromFields(fields),
             codecDetail = CodecDiagnosticDetail.fromFields(fields),
             importDiagnostic = ImportDiagnosticInfo.fromFields(fields),
+            sessionRecovery = SessionRecoveryInfo.fromFields(fields),
             metadataIssues = MetadataIssues.parse(fields["metadataIssues"].orEmpty()),
             metadataPhase = MetadataIssuePhase.entries.firstOrNull{it.name==fields["metadataPhase"]},
             gps = GpsDiagnosticInfo.fromFields(fields),
@@ -630,6 +661,7 @@ data class SafeInfo(
             previewExceptionType=PreviewExceptionType.entries.firstOrNull { it.name==fields["previewExceptionType"] },
             previewFailureReason=PreviewFailureReason.entries.firstOrNull { it.name==fields["previewFailureReason"] },
             previewCleanupExceptionType=PreviewExceptionType.entries.firstOrNull { it.name==fields["previewCleanupExceptionType"] },
+            negativePreviewDetails=NegativePreviewDetails.parse(fields),
             negativePreviewOutcome=NegativePreviewOutcome.entries.firstOrNull{it.name==fields["negativePreviewOutcome"]},
             preparedPipelinePrepareMs=fields["preparedPipelinePrepareMs"]?.toLongOrNull()?.takeIf{it in 0..604_800_000},
             preparedFrontHits=fields["preparedFrontHits"]?.toLongOrNull()?.takeIf{it in 0..1_800_000_000},
@@ -747,7 +779,7 @@ data class SafeInfo(
             halationColor=fields["halationColor"]?.let(HalationColor::fromId),
             exportAttempt=fields["exportAttempt"]?.toLongOrNull()?.takeIf { it > 0 },
             exportStageTimes=ExportStageTime.entries.mapNotNull { key ->
-                (fields[key.field] ?: fields[key.diskKey])?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..604_800_000.0 }?.let { key to it }
+                (fields[key.field] ?: fields[key.diskKey] ?: fields[key.legacyDiskKey])?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..604_800_000.0 }?.let { key to it }
             }.toMap(),
             exportPoolStatus=fields["exportPoolStatus"]?.let { id -> ExportPoolStatus.entries.firstOrNull { it.id == id } },
             exportWorkers=fields["exportWorkers"]?.toLongOrNull(),
