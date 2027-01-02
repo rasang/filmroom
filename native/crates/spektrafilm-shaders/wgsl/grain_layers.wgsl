@@ -96,7 +96,7 @@ fn next_unit(state: ptr<function, u32>) -> f32 {
 fn standard_normal(state: ptr<function, u32>) -> f32 {
     let u1 = next_unit(state);
     let u2 = next_unit(state);
-    let r = sqrt(-2.0 * log(max(u1, 1e-7)));
+    let r = sqrt(max(0.0, -2.0 * log(max(u1, 1e-7))));
     return r * cos(6.28318530717958647 * u2);
 }
 
@@ -241,9 +241,10 @@ fn read_layer(pt: u32, ch: u32, sl: u32, use_shared: bool) -> f32 {
 // All three layers of a channel share one density axis.
 fn layer_interval(q: f32, ch: u32, use_shared: bool) -> LayerInterval {
     let np = params.n_points;
+    if np < 2u { return LayerInterval(0u, 0u, 0.0); }
     let a_first = read_axis(0u, ch, use_shared);
     let a_last = read_axis(np - 1u, ch, use_shared);
-    if np < 2u || !(q > a_first) {
+    if !(q > a_first) {
         return LayerInterval(0u, 0u, 0.0);
     }
     if q >= a_last {

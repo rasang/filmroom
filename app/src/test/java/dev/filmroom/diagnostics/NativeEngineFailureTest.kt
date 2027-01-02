@@ -16,6 +16,22 @@ import org.robolectric.annotation.Config
 @Config(sdk=[35],manifest=Config.NONE)
 class NativeEngineFailureTest {
     private val engine get()=FilmEngine(ApplicationProvider.getApplicationContext())
+    @Test fun preparedCacheRequiresAnExplicitCurrentReceiptAndKeepsItsOwnFailureStage() {
+        val owner=engine
+        owner.checkPreparedAssetsResult(JSONObject("""{"ok":true,"schemaVersion":1}"""))
+        for(json in listOf("""{"ok":false,"schemaVersion":1,"code":"INTERNAL_ERROR"}""",
+            """{"ok":"true","schemaVersion":1}""","""{"ok":true,"schemaVersion":"1"}""",
+            """{"ok":true}""","""{"schemaVersion":1}""")) {
+            try {
+                owner.checkPreparedAssetsResult(JSONObject(json))
+                fail("Unconfirmed cache transition")
+            } catch(e:EngineException) {
+                assertEquals(EngineFailure.INTERNAL,e.failure)
+                assertEquals(NativeEngineStage.RETIRE_OR_ADMIT,e.nativeEngineStage)
+                assertTrue(e.suppressed.isEmpty())
+            }
+        }
+    }
     private fun failure(code:String,stage:String):EngineException {
         val result=JSONObject().put("ok",false).put("code",code).put("stage",stage)
             .put("message","/private/user-photo GPS secret").put("inputPath","content://private/photo")

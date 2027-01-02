@@ -30,7 +30,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var rgb = vec3<f32>(data[base], data[base + 1u], data[base + 2u]);
     var frame_max = original_max;
     if params.boost_ev != 0.0 {
-        if original_max == 0.0 {
+        if original_max <= 0.0 {
             rgb = vec3<f32>(0.0);
             frame_max = 0.0;
         } else {

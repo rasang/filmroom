@@ -12,6 +12,13 @@ struct Params {
 
 var<workgroup> partial: array<f32, 256>;
 
+// max() may discard a NaN operand. Preserve invalid input across reduction passes.
+fn checked_max(a: f32, b: f32) -> f32 {
+    let invalid = (bitcast<u32>(a) & 0x7f800000u) == 0x7f800000u ||
+                  (bitcast<u32>(b) & 0x7f800000u) == 0x7f800000u;
+    return select(max(a, b), bitcast<f32>(0x7fc00000u), invalid);
+}
+
 @compute @workgroup_size(256)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -22,7 +29,7 @@ fn main(
     let end = min(start + 2048u, params.n_values);
     var m = -3.402823466e38;
     for (var idx = start + local; idx < end; idx += 256u) {
-        m = max(m, input[idx]);
+        m = checked_max(m, input[idx]);
     }
     partial[local] = m;
     workgroupBarrier();
@@ -30,7 +37,7 @@ fn main(
     var stride = 128u;
     loop {
         if local < stride {
-            partial[local] = max(partial[local], partial[local + stride]);
+            partial[local] = checked_max(partial[local], partial[local + stride]);
         }
         workgroupBarrier();
         if stride == 1u {

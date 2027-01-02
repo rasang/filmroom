@@ -328,6 +328,7 @@ data class SafeInfo(
     val gpuActive: Boolean? = null,
     val gpuBackend: GpuBackend? = null,
     val gpuStage: GpuStage? = null,
+    val gpuFamily: GpuFamily? = null,
     val gpuAdapterModel: Int? = null,
     val gpuBatches: Long? = null,
     val gpuBindGroups: GpuBindGroups? = null,
@@ -552,7 +553,8 @@ data class SafeInfo(
         gpuActive?.let{put("gpuActive",it)}
         gpuBackend?.let{put("gpuBackend",it.id)}
         gpuStage?.let{put("gpuStage",it.id)}
-        integer("gpuAdapterModel",gpuAdapterModel?.toLong(),9999, 100)
+        gpuFamily?.let{put("gpuFamily",it.id)}
+        integer("gpuAdapterModel",gpuAdapterModel?.toLong(),9999, if(gpuFamily==GpuFamily.MALI || gpuFamily==GpuFamily.IMMORTALIS)10L else 100L)
         integer("gpuBatches",gpuBatches,1_800_000_000)
         gpuBindGroups?.let { putAll(it.fields()) }
         gpuExportCounters?.let { putAll(it.fields()) }
@@ -794,6 +796,7 @@ data class SafeInfo(
             gpuActive=fields["gpuActive"]?.toBooleanStrictOrNull(),
             gpuBackend=fields["gpuBackend"]?.let{id->GpuBackend.entries.firstOrNull{it.id==id}},
             gpuStage=fields["gpuStage"]?.let{id->GpuStage.entries.firstOrNull{it.id==id}},
+            gpuFamily=fields["gpuFamily"]?.let{id->GpuFamily.entries.firstOrNull{it.id==id}},
             gpuAdapterModel=fields["gpuAdapterModel"]?.toIntOrNull(),
             gpuBatches=fields["gpuBatches"]?.toLongOrNull(),
             gpuBindGroups=GpuBindGroups.parse(fields),

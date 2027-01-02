@@ -8,6 +8,52 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class PreparedAssetsOwnerTest {
+    @Test fun delayedPressureReceiptFinishesDetachedCloseExactlyOnce() {
+        val order=mutableListOf<String>()
+        lateinit var pressure:()->Unit
+        var reject=true
+        val owner=PreparedAssetsOwner({_,bytes->
+            if(bytes==0L) {
+                if(reject)error("busy")
+                order+="confirmed"
+            }
+        },{_,p->pressure=p;AutoCloseable{order+="released"}})
+        assertTrue(owner.prepare(41))
+        try {
+            owner.closeAfterRetirement {order+="destroyed"}
+            fail("Unconfirmed close")
+        } catch(_:IllegalStateException) {}
+        assertTrue(order.isEmpty())
+        reject=false
+        pressure()
+        pressure()
+        owner.closeAfterRetirement {fail("repeated close")}
+        assertEquals(listOf("confirmed","released","destroyed"),order)
+    }
+    @Test fun failedDisableCannotBeReusedEvenOnTheSameHandle() {
+        val calls=mutableListOf<Long>()
+        var pending=0
+        var reject=true
+        val owner=PreparedAssetsOwner({_,bytes->
+            calls+=bytes
+            if(bytes==0L && reject)error("retirement refused")
+        },{_,_->pending++;AutoCloseable{pending--}})
+        assertTrue(owner.prepare(41))
+        repeat(4) { attempt->
+            try {
+                if(attempt==0)owner.retire() else owner.prepare(41)
+                fail("Unconfirmed cache must not be readmitted")
+            } catch(_:IllegalStateException) {}
+            assertEquals(1,pending)
+            assertEquals(2+attempt,calls.size)
+        }
+        reject=false
+        assertTrue(owner.prepare(41))
+        assertEquals(listOf(PreparedAssetsOwner.BYTES,0L,0L,0L,0L,0L,PreparedAssetsOwner.BYTES),calls)
+        assertEquals(1,pending)
+        owner.close()
+        assertEquals(0,pending)
+    }
     @Test fun zoomOnlyBorrowsSpareCapacityAfterTheSourceAndFullStageLease()=runBlocking {
         val mib=NativeMemoryPolicy.MIB
         val limiter=NativeWorkLimiter()

@@ -400,7 +400,8 @@ pub fn progress_update(engine:&Engine,stage:&'static str,done:u64,total:u64) {
 /// The raw pass and aggregate stage are one snapshot, even under concurrent JNI polling.
 pub fn progress_update_export(engine:&Engine,event:crate::streamed_progress::ExportProgress) {
     if let Ok(mut p)=engine.progress.lock(){
-        if matches!(event.phase,"gpu_memory_budget_fallback"|"gpu_binding_limit_fallback"|"gpu_unavailable_fallback"|"gpu_execution_fallback"|"unsupported_adapter"|"cpu_checkpoint_resume") {
+        if matches!(event.phase,"gpu_memory_budget_fallback"|"gpu_binding_limit_fallback"|"gpu_unavailable_fallback"|"gpu_execution_fallback"|"unsupported_adapter"|"cpu_checkpoint_resume"|
+            "limits_insufficient"|"no_adapter"|"device_failure"|"timeout_device"|"self_test_failed") {
             p.gpu_fallback_reason=Some(event.phase);return;
         }
         if let Some(gpu)=event.gpu {p.gpu_work=Some(gpu);}
@@ -649,35 +650,37 @@ fn completion_guard_for(uncertain:bool)->Result<()> {
 }
 pub(crate) fn gpu_completion_guard()->Result<()> {
     #[cfg(feature="adreno-gpu")]
-    let uncertain=FULL_CHAIN_GPU.get().and_then(Option::as_ref).is_some_and(|gpu|gpu.completion_uncertain());
+    let uncertain=FULL_CHAIN_GPU.get().and_then(|v|v.as_ref().ok()).is_some_and(|gpu|gpu.completion_uncertain());
     #[cfg(not(feature="adreno-gpu"))]
     let uncertain=false;
     completion_guard_for(uncertain)
 }
 #[cfg(feature="adreno-gpu")]
-static FULL_CHAIN_GPU: OnceLock<Option<spektrafilm_gpu::wgpu_backend::WgpuBackend>>=OnceLock::new();
+type FullChainDevice=std::result::Result<spektrafilm_gpu::wgpu_backend::WgpuBackend,spektrafilm_gpu::wgpu_backend::InitFailure>;
 #[cfg(feature="adreno-gpu")]
-static FULL_CHAIN_UNSUPPORTED: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static FULL_CHAIN_GPU: OnceLock<FullChainDevice>=OnceLock::new();
+
 #[cfg(feature="adreno-gpu")]
-pub(crate) fn full_chain_unsupported()->bool { FULL_CHAIN_UNSUPPORTED.load(Ordering::Acquire) }
-#[cfg(feature="adreno-gpu")]
-fn full_chain_unavailable_reason(unsupported:bool)->&'static str {
-    if unsupported { "unsupported_adapter" } else { "gpu_unavailable_fallback" }
+fn device_refusal(device:Option<&FullChainDevice>)->&'static str {
+    match device {
+        Some(Err(reason))=>reason.reason(),
+        Some(Ok(gpu)) if !gpu.is_healthy()=>"device_failure",
+        _=>"gpu_unavailable_fallback",
+    }
 }
-/// Lazily initialized process-wide backend. Unavailable before submission permits
-/// ordinary CPU fallback; uncertain submitted work is blocked by the guard above.
+#[cfg(feature="adreno-gpu")]
+pub(crate) fn full_chain_unavailable_reason()->&'static str {device_refusal(FULL_CHAIN_GPU.get())}
+
+/// One initializer per process, including timeout and late-return failures.
+/// Synthetic startup work owns no user image, native handle or cache lease.
 #[cfg(feature = "adreno-gpu")]
 pub(crate) fn full_chain_gpu() -> Option<&'static spektrafilm_gpu::wgpu_backend::WgpuBackend> {
-    FULL_CHAIN_GPU.get_or_init(||std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    FULL_CHAIN_GPU.get_or_init(||spektrafilm_gpu::wgpu_backend::WgpuBackend::try_new_with_adapter_filter(|_info| {
         #[cfg(target_os="android")]
-        { spektrafilm_gpu::wgpu_backend::WgpuBackend::new_with_adapter_filter(|info| {
-            let eligible=crate::adreno::eligible_adapter(info.vendor,&info.name,info.backend==wgpu::Backend::Vulkan,info.device_type!=wgpu::DeviceType::Cpu);
-            if !eligible { FULL_CHAIN_UNSUPPORTED.store(true,Ordering::Release); }
-            eligible
-        }) }
+        {crate::adreno::eligible_adapter(_info.vendor,&_info.name,_info.backend==wgpu::Backend::Vulkan,_info.device_type!=wgpu::DeviceType::Cpu)}
         #[cfg(not(target_os="android"))]
-        { spektrafilm_gpu::wgpu_backend::WgpuBackend::new() }
-    })).ok().flatten()).as_ref()
+        {true}
+    })).as_ref().ok()
 }
 
 /// Read-only identity of an ALREADY initialized healthy device. Never creates a device,
@@ -686,7 +689,7 @@ pub(crate) fn encoded_reuse_probe(use_gpu:bool)->Option<serde_json::Value> {
     if !use_gpu {return Some(serde_json::json!({"version":1,"backend":"cpu","algorithm":"streamed-cpu-v1-cinestill4g-v1","precision":if cfg!(feature="precision-f64"){"f64"}else{"f32"}}));}
     #[cfg(feature="adreno-gpu")]
     {
-        let gpu=FULL_CHAIN_GPU.get()?.as_ref()?;
+        let gpu=FULL_CHAIN_GPU.get()?.as_ref().ok()?;
         if !gpu.is_healthy(){return None;}
         return Some(serde_json::json!({"version":1,"backend":"wgpu","algorithm":crate::gpu_export::ALGORITHM,
             "deviceOwner":format!("{:p}",gpu),"adapter":gpu.adapter_name(),"binding":gpu.max_storage_buffer_binding_size(),"precision":"gpu-f32-cpu-f64-boundaries-f32-io"}));
@@ -699,7 +702,7 @@ pub(crate) fn encoded_reuse_probe(use_gpu:bool)->Option<serde_json::Value> {
 /// A submitted command alone is not success: only validated completed output is active.
 #[cfg(feature = "adreno-gpu")]
 pub(crate) fn resident_diagnostics(gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,batches:u64,stage:&'static str)->crate::adreno::GpuDiagnostics {
-    crate::adreno::GpuDiagnostics {write_passes:Vec::new(),requested:true,active:batches>0,available:gpu.is_healthy(),adapter:gpu.adapter_name().to_owned(),backend:"wgpu",accelerated_stage:stage,gpu_batches:batches,bind_groups:None,export_counters:None,cpu_fallbacks:0,reason:if stage=="tiled-chain"{"approximate_tiled_chain"}else if stage=="banded-chain"{"approximate_banded_chain"}else{"approximate_resident_chain"}.into(),startup_self_test_passed:false,numeric_guard_passed:true}
+    crate::adreno::GpuDiagnostics {write_passes:Vec::new(),requested:true,active:batches>0,available:gpu.is_healthy(),adapter:gpu.adapter_name().to_owned(),backend:"wgpu",accelerated_stage:stage,gpu_batches:batches,bind_groups:None,export_counters:None,cpu_fallbacks:0,reason:if stage=="tiled-chain"{"approximate_tiled_chain"}else if stage=="banded-chain"{"approximate_banded_chain"}else{"approximate_resident_chain"}.into(),startup_self_test_passed:gpu.startup_self_test_passed(),numeric_guard_passed:gpu.startup_self_test_passed() && gpu.is_healthy()}
 }
 // The installer writes an immutable marker and replaces it by rename. The
 // marker identity is only a read-through key for this engine, never the
@@ -1063,12 +1066,14 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
             }));
             check_cancellation(engine,generation)?;
             match attempt {
-                Ok(Some(output))=>accelerated=Some((output,resident_diagnostics(gpu,gpu.thread_submits().saturating_sub(before),"full-resident-chain"))),
+                Ok(Some(output)) if gpu.is_healthy()=>accelerated=Some((output,resident_diagnostics(gpu,gpu.thread_submits().saturating_sub(before),"full-resident-chain"))),
+                _ if !gpu.is_healthy()=>gpu_note=Some(full_chain_unavailable_reason()),
                 _=>gpu_note=Some("gpu_execution_fallback"),
             }
-        }else {gpu_note=Some(full_chain_unavailable_reason(full_chain_unsupported()));}
+        }else {gpu_note=Some(full_chain_unavailable_reason());}
     }
     let (output,gpu)=if let Some(done)=accelerated {done}else {
+        check_cancellation(engine,generation)?;
         let backend=crate::adreno::AdrenoDensityBackend::with_enabled(params.use_gpu&&gpu_note.is_none());
         let output=pipe.process(image.into_inner().unwrap_or_else(widen),&backend);let mut diagnostics=backend.diagnostics();
         if let Some(reason)=gpu_note {diagnostics.requested=params.use_gpu;diagnostics.cpu_fallbacks+=1;diagnostics.reason=reason.into();}
@@ -1473,8 +1478,12 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
     }
     #[cfg(feature="adreno-gpu")]
     #[test] fn unsupported_adapter_has_explicit_fallback_reason() {
-        assert_eq!(full_chain_unavailable_reason(true),"unsupported_adapter");
-        assert_eq!(full_chain_unavailable_reason(false),"gpu_unavailable_fallback");
+        use spektrafilm_gpu::wgpu_backend::InitFailure::*;
+        for (reason,name) in [(UnsupportedAdapter,"unsupported_adapter"),(Limits,"limits_insufficient"),
+            (NoAdapter,"no_adapter"),(Device,"device_failure"),(Timeout,"timeout_device"),(SelfTest,"self_test_failed")] {
+            assert_eq!(device_refusal(Some(&Err(reason))),name);
+        }
+        assert_eq!(device_refusal(None),"gpu_unavailable_fallback");
     }
     #[test] fn checked_dimensions() {assert_eq!(required_bytes(16,16).unwrap(),3072);assert!(required_bytes(0,1).is_err());assert!(required_bytes(i32::MAX,i32::MAX).is_err());assert_eq!(required_bytes(768,768).unwrap(),768*768*12);assert_eq!(required_bytes(1280,1280).unwrap(),1280*1280*12);assert!(required_bytes(1281,1280).is_err());}
     #[test] fn rgba8_encode_matches_kotlin_srgb8() {
@@ -2016,7 +2025,7 @@ mod encoded_reuse_probe_tests {
         let before=super::FULL_CHAIN_GPU.get().is_some();
         let probe=super::encoded_reuse_probe(true);
         assert_eq!(before,super::FULL_CHAIN_GPU.get().is_some());
-        let device=super::FULL_CHAIN_GPU.get().and_then(|v|v.as_ref());
+        let device=super::FULL_CHAIN_GPU.get().and_then(|v|v.as_ref().ok());
         assert_eq!(probe.is_some(),device.is_some_and(|g|g.is_healthy()));
         if let Some(probe)=probe {
             assert_eq!(probe["backend"],"wgpu");assert_eq!(probe["algorithm"],crate::gpu_export::ALGORITHM);

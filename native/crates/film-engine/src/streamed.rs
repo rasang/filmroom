@@ -289,7 +289,7 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
      match attempt {
        Ok(Ok(metrics))=>return Ok(metrics),
        Ok(Err(e)) if matches!(e.code,"CANCELLED"|"INVALID_PIXELS"|"NONFINITE_OUTPUT"|"INVALID_OUTPUT_SHAPE"|"CHECKPOINT_INVALID"|"IO_ERROR"|"INSUFFICIENT_STORAGE")=>return Err(e),
-       Ok(Err(e))=>resident_fallback=Some(match e.code {"GPU_MEMORY_BUDGET"=>"gpu_memory_budget_fallback","GPU_BINDING_LIMIT"=>"gpu_binding_limit_fallback","GPU_UNAVAILABLE"=>"gpu_unavailable_fallback","GPU_UNSUPPORTED_ADAPTER"=>"unsupported_adapter",_=>"gpu_execution_fallback"}),
+       Ok(Err(e))=>resident_fallback=Some(match e.code {"GPU_MEMORY_BUDGET"=>"gpu_memory_budget_fallback","GPU_BINDING_LIMIT"=>"gpu_binding_limit_fallback","GPU_UNAVAILABLE"=>crate::mobile::full_chain_unavailable_reason(),_=>"gpu_execution_fallback"}),
        Err(_)=>resident_fallback=Some("gpu_execution_fallback"),
      }
    }

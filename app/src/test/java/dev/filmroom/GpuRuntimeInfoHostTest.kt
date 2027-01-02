@@ -96,4 +96,27 @@ class GpuRuntimeInfoHostTest {
         assertFalse(SafeInfo(meteredEv=Double.POSITIVE_INFINITY).fields().containsKey("meteredEv"))
         assertNull(GpuRuntimeInfo.fromNativeResult(JSONObject()).meteredEv)
     }
+
+    @Test fun classifyOnlyWholeKnownNamesAndPreserveFallbackEvidence() {
+        for ((name, family, model) in listOf(
+            Triple("Adreno (TM) 830",GpuFamily.ADRENO,830),
+            Triple("ARM Mali-G78 MC10",GpuFamily.MALI,78),
+            Triple("Mali-G610",GpuFamily.MALI,610),
+            Triple("Immortalis-G925",GpuFamily.IMMORTALIS,925),
+            Triple("Samsung Xclipse 940",GpuFamily.XCLIPSE,940),
+            Triple("PowerVR Rogue GE8320",GpuFamily.POWERVR,8320),
+            Triple("PowerVR BXM-8-256",GpuFamily.POWERVR,null),
+            Triple("Maleoon 910",GpuFamily.MALEOON,910))) {
+            val info=GpuRuntimeInfo.fromNativeResult(JSONObject().put("gpu",gpu().put("adapter",name)))
+            assertEquals(family,info.gpuFamily)
+            assertEquals(model,info.gpuAdapterModel)
+            assertEquals(info,SafeInfo.parse(info.fields()))
+            assertNull(GpuFamily.identify("$name /private/sensitive"))
+            assertFalse(info.fields().toString().contains(name))
+        }
+        assertNull(SafeInfo.parse(mapOf("gpuFamily" to "private")).gpuFamily)
+        for(reason in listOf(GpuReason.LIMITS_INSUFFICIENT,GpuReason.TIMEOUT_DEVICE,GpuReason.DEVICE_FAILURE,GpuReason.SELF_TEST_FAILED,GpuReason.NO_ADAPTER)) {
+            assertEquals(reason,GpuRuntimeInfo.fallbackFromProgress(JSONObject().put("gpuFallbackReason",reason.id))?.gpuReason)
+        }
+    }
 }

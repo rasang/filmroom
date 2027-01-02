@@ -161,7 +161,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
     private fun retainRefinement(bytes:Long,onPressure:(()->Unit)?=null):AutoCloseable =
         NativeWorkReservations.retainWithHeadroom(bytes,NativeWorkReservations.snapshot(context),zoomQuickSpareBytes,onPressure)
     private val preparedAssets=PreparedAssetsOwner(
-        configureNative={ owner,bytes -> checkNativeResult(JSONObject(NativeFilmBridge.nativeSetPreparedAssetsBudget(owner,bytes))) },
+        configureNative={ owner,bytes -> checkPreparedAssetsResult(JSONObject(NativeFilmBridge.nativeSetPreparedAssetsBudget(owner,bytes))) },
         reserve=::retainRefinement,
     )
     private fun supportsPreparedAssets(caps:JSONObject)=caps.opt("preparedSpectralCacheAbi")==1 &&
@@ -207,9 +207,12 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             val keepInputs=forOriginal && !ownsSources && runCatching {
                 NativeWorkReservations.canKeepInputsForDetail(NativeWorkReservations.snapshot(context))
             }.getOrDefault(false)
-            if(!keepInputs)refinedSources.retire()
-            try { refinedStageCache.retire() } finally { preparedAssets.retireZoom() }
+            retireRefinedLocked(keepInputs)
         }
+    }
+    private fun retireRefinedLocked(keepInputs:Boolean) {
+        if(!keepInputs)refinedSources.retire()
+        try { refinedStageCache.retire() } finally { preparedAssets.retireZoom() }
     }
     private val prewarmGeneration=java.util.concurrent.atomic.AtomicLong()
     private var prewarmOwner=0L
@@ -237,14 +240,46 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
         // Native zero-budget acknowledgement waits for render_lock and all front
         // leases to drain. Never destroy the registry entry before retirement.
         preparedAssets.retire()
-        val previous=handle;handle=0L;preparedHandleDirectory=null
+        val previous=detachHandleLocked()
         if(previous!=0L)NativeFilmBridge.nativeDestroy(previous)
+    }
+    private fun detachHandleLocked():Long {
+        val previous=handle
+        handle=0L
+        preparedHandleDirectory=null
+        return previous
+    }
+    private fun resetAfterFailure(cause:Throwable) {
+        try { resetHandle() } catch(cleanup:Throwable) { if(cleanup!==cause)cause.addSuppressed(cleanup) }
     }
     /** Retire only once the serialized native call has returned; never free a running engine. */
     fun close() {
         cancelPrewarm()
         synchronized(handleLock){if(closed)return;closed=true;if(handle!=0L)NativeFilmBridge.nativeCancel(handle)}
-        CoroutineScope(Dispatchers.IO).launch { renderMutex.withLock { resetHandle();previewStageCache.close();refinedStageCache.close();preparedAssets.close();if(ownsSources)refinedSources.close() } }
+        CoroutineScope(Dispatchers.IO).launch {
+            renderMutex.withLock {
+                try {
+                    val previous=synchronized(handleLock) {
+                        previewStageCache.close()
+                        refinedStageCache.close()
+                        detachHandleLocked()
+                    }
+                    preparedAssets.closeAfterRetirement {
+                        if(previous!=0L)NativeFilmBridge.nativeDestroy(previous)
+                    }
+                } catch(cancel:CancellationException) {
+                    throw cancel
+                } catch(failure:Exception) {
+                    // A negative acknowledgement keeps the handle and its charge.
+                    // A detached close has no render caller to receive the error.
+                    val cleanup=Diagnostics.begin(Operation.CLEANUP)
+                    Diagnostics.event(cleanup,Stage.ERROR,OperationTrace.failureInfo(failure,0),ErrorCode.CLEANUP_UNCERTAIN)
+                    Diagnostics.end(cleanup,Outcome.FAILED)
+                } finally {
+                    if(ownsSources)refinedSources.close()
+                }
+            }
+        }
     }
     internal fun prepareHandleIfIdle(data:File) {
         if(closed || unavailable!=null || ExportWorkAdmissions.prewarmBlocked || !renderMutex.tryLock())return
@@ -337,7 +372,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
     internal fun zoomSourceReady(photo:PhotoSource,revision:String)=
         refinedSources.ready(photo,dev.filmroom.roi.ZoomFramePolicy.FIRST_EDGE,revision)
     internal suspend fun prepareZoomSource(photo:PhotoSource,revision:String) {
-        if(zoomSourceReady(photo,revision) || !backgroundPreviewAllowed(context))return
+        if(!processRefinedGpu.available || zoomSourceReady(photo,revision) || !backgroundPreviewAllowed(context))return
         if(photo.linearFile==null || closed || unavailable!=null || ExportWorkAdmissions.prewarmBlocked)return
         withContext(Dispatchers.IO) {
             if(!renderMutex.tryLock())return@withContext
@@ -394,7 +429,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             trace.previewStage(PreviewFailureStage.CAPABILITIES)
             val capabilities=try{JSONObject(NativeFilmBridge.capabilitiesJson)}catch(_:UnsatisfiedLinkError){JSONObject()}
             if((if(zoomRequested)PreviewNativeContract.supportsZoomRefinedBitmap(capabilities,refinementEdge)else PreviewNativeContract.supportsRefinedBitmap(capabilities)) && (!preImaging || capabilities.optInt("preImagingAbi")==1)) {
-                try {
+                val refined=processRefinedGpu.attempt(zoomRequested,{retireRefinedLocked(false)}) {
                     val allowCache=!preImaging && refinementEdge<=2048 && PreviewNativeContract.supportsRefinedCache(capabilities)
                     val probeZoom=refinementEdge==NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE && capabilities.opt("zoomPlanAbi")==1
                     val zoomBudgetAbi=zoomRequested && PreviewNativeContract.supportsZoomBudget(capabilities)
@@ -404,16 +439,14 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                         budget=NativeMemoryPolicy.chooseZoomBudgetMiB(NativeWorkReservations.snapshot(context),staged,compact)
                             ?: throw EngineException(EngineFailure.BUDGET)
                     }
-                    return@renderWork renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge,
+                    renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge,
                         allowCache,probeZoom,zoomBudgetAbi,staged && budget>512,compact,supportsPreparedAssets(capabilities),automatic)
-                } catch(e:EngineException) {
-                    // A large halo or other resident work can prevent the 1536 plan.
-                    // Its leases have unwound. Allow one genuine 768 render, never a zoom substitute.
-                    if(zoomRequested || e.failure!=EngineFailure.BUDGET)throw e
-                    job.ensureActive()
-                    trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
-                    budget=memoryBudgetMiB()
                 }
+                if(refined!=null)return@renderWork refined
+                // GPU declined this tier or the plan did not fit. All leases
+                // have unwound. Re-admit one real detail frame at the current budget.
+                trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
+                budget=memoryBudgetMiB()
             }
         }
         if(zoomRequested)throw EngineException(EngineFailure.BUDGET)
@@ -568,7 +601,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             capture(rendered);delivered=true;rendered
         } catch(t:Throwable) {
             // Cleanup must not replace the original diagnostic failure.
-            try { resetHandle() } catch(cleanup:Throwable) { if(cleanup!==t)t.addSuppressed(cleanup) }
+            resetAfterFailure(t)
             throw t
         }
         finally { if(!delivered && !rendered.isRecycled)rendered.recycle() }
@@ -757,8 +790,9 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                         job.ensureActive()
                     }
                     trace.mark(Stage.NATIVE_EXIT,GpuRuntimeInfo.fromNativeResult(result).copy(previewJniWallMs=jniMs))
-                    checkNativeResult(result)
                     if(plannedParams!=null)preparedAssets.retireZoom()
+                    processRefinedGpu.checkRefinedResult(result)
+                    checkNativeResult(result)
                     trace.previewStage(PreviewFailureStage.SOURCE_VALIDATION)
                     check(photo.previewSourceRevision()==sourceRevision){"Source changed during refinement"}
                     trace.previewStage(PreviewFailureStage.OUTPUT_VALIDATION)
@@ -794,8 +828,9 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             // state only if JNI returned a known terminal result and cleanup ran.
             val cancelledAfterDrain=confirmedDrain && t is CancellationException && !job.isActive && t.suppressed.isEmpty()
             val idleMiss=zoom && !admitted && (t is CancellationException || (t is EngineException && t.failure==EngineFailure.BUDGET)) && t.suppressed.isEmpty()
-            if(!idleMiss && !cancelledAfterDrain && probe?.canKeepHandle(job,t)!=true) {
-                try{resetHandle()}catch(cleanup:Throwable){if(cleanup!==t)t.addSuppressed(cleanup)}
+            val gpuRefused=t is RefinedGpuGate.Refused && t.suppressed.isEmpty()
+            if(!idleMiss && !cancelledAfterDrain && !gpuRefused && probe?.canKeepHandle(job,t)!=true) {
+                resetAfterFailure(t)
             }
             throw t
         } finally {
@@ -814,7 +849,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                 job.ensureActive();val plan=planForHandle(created,width,height,parameters,budget,preImaging)
                 trace.mark(Stage.NATIVE_EXIT,SafeInfo(width=width,height=height,memoryBudgetMiB=budget,estimatedWorkingBytes=plan.workingBytes))
                 plan
-            } catch(t:Throwable){resetHandle();throw t}
+            } catch(t:Throwable){resetAfterFailure(t);throw t}
         } }
     }
     private fun planForHandle(created:Long,width:Int,height:Int,parameters:EditorState,budget:Int,preImaging:JSONObject?=null):NativeExportPlan {
@@ -940,7 +975,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             val created=ensureHandle(data)
             val result:String
             try {job.ensureActive();val plan=planForHandle(created,width,height,parameters,budget);requireExportSpace(plan,true);result=withExportReservation(plan.workingBytes){exportWithProgress(created,input,output,width,height,parameters,budget,trace,onProgress)}}
-            catch(t:Throwable){resetHandle();throw t}
+            catch(t:Throwable){resetAfterFailure(t);throw t}
             job.ensureActive()
             val metadata=JSONObject(result)
             trace.mark(Stage.NATIVE_EXIT,ExportExecutionInfo.fromNativeResult(metadata))
@@ -992,7 +1027,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                             workspace,progressOnMain,cacheDiskReserveBytes,preImaging,preserveHighlights,checkpointed,allowCommittedOutput)
                     }
                 }
-                catch(t:Throwable){resetHandle();throw t}
+                catch(t:Throwable){resetAfterFailure(t);throw t}
                 job.ensureActive()
                 val result=JSONObject(raw)
                 trace.mark(Stage.NATIVE_EXIT,ExportExecutionInfo.fromNativeResult(result))
@@ -1042,10 +1077,16 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
         try {val result=work{produced=it};handedOff=true;return result}
         finally {if(!handedOff)produced?.delete()}
     }
+    // Called while PreparedAssetsOwner is locked, possibly by resetHandle itself.
+    // Never re-enter the owner or release a lease on a coerced/missing receipt.
+    internal fun checkPreparedAssetsResult(result:JSONObject) {
+        if(result.opt("ok")==true && result.opt("schemaVersion")==1)return
+        throw EngineException(EngineFailure.INTERNAL,NativeEngineCode.fromId(result.optString("code")),
+            NativeEngineStage.RETIRE_OR_ADMIT)
+    }
     internal fun checkNativeResult(result:JSONObject) {
         if(result.optBoolean("ok"))return
-        resetHandle()
-        throw EngineException(when(result.optString("code")){
+        val failure=EngineException(when(result.optString("code")){
             "GPU_COMPLETION_UNCERTAIN"->EngineFailure.GPU_COMPLETION_UNCERTAIN
             "GPU_UNAVAILABLE"->EngineFailure.UNAVAILABLE
             "GPU_BINDING_LIMIT"->EngineFailure.BUDGET
@@ -1059,6 +1100,8 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             "IO_ERROR"->EngineFailure.STORAGE
             else->EngineFailure.INTERNAL
         },NativeEngineCode.fromId(result.optString("code")),NativeEngineStage.fromId(result.optString("stage")))
+        resetAfterFailure(failure)
+        throw failure
     }
     private suspend fun <T> withExportReservation(bytes:Long,work:suspend ()->T):T =
         ExportWorkAdmissions.run { withNativeReservation(bytes,work) }

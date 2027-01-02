@@ -92,6 +92,7 @@ fn reinhard_knee(d: f32, threshold: f32, limit: f32, power: f32) -> f32 {
         return d;
     }
     let scale = limit - threshold;
+    if !(scale > 0.0) || !(power > 0.0) { return d; }
     let x = (d - threshold) / scale;
     if x >= 1e5 {
         return limit;
@@ -103,6 +104,9 @@ fn reinhard_knee(d: f32, threshold: f32, limit: f32, power: f32) -> f32 {
         y = x / pow(1.0 + x6, 1.0 / 6.0);
     } else if power == 2.0 {
         y = x * inverseSqrt(1.0 + x * x);
+    } else if x > 1.0 && power > 7.0 && power * log2(x) > 120.0 {
+        // The asymptote is already within one f32 ulp. Avoid overflowing x^power.
+        y = 1.0;
     } else {
         y = x / pow(1.0 + pow(x, power), 1.0 / power);
     }
@@ -133,7 +137,9 @@ fn cam16_padc_forward(rgb: vec3<f32>) -> vec3<f32> {
 
 fn cam16_padc_inverse(rgb: vec3<f32>) -> vec3<f32> {
     let d = rgb - 0.1;
-    let base = (27.13 * abs(d)) / (400.0 - abs(d));
+    // Outside the inverse response domain, stay inside the last finite bin.
+    let magnitude = min(abs(d), vec3<f32>(399.99997));
+    let base = (27.13 * magnitude) / (400.0 - magnitude);
     return sign(d) * 100.0 / CAM16_F_L * pow(base, vec3<f32>(1.0 / 0.42));
 }
 
@@ -213,14 +219,14 @@ fn compress_cam16ucs(rgb: vec3<f32>) -> vec3<f32> {
     }
     let e_t = 0.25 * ((COS_2 * ch - SIN_2 * sh) + 3.8);
     let a_resp0 = (2.0 * p.x + p.y + p.z / 20.0 - 0.305) * CAM16_N_BB;
-    let jj0 = 100.0 * pow(a_resp0 / CAM16_A_W, CAM16_CZ);
+    let jj0 = 100.0 * pow(max(a_resp0 / CAM16_A_W, 0.0), CAM16_CZ);
     let sqrt_jj0 = sqrt(jj0 / 100.0);
     let denom = p.x + p.y + 21.0 * p.z / 20.0;
     var t0 = 0.0;
     if denom != 0.0 {
         t0 = CAM16_ECC * (e_t * ab_len) / denom;
     }
-    let cc0 = pow(t0, 0.9) * sqrt_jj0 * CAM16_CC_F;
+    let cc0 = pow(max(t0, 0.0), 0.9) * sqrt_jj0 * CAM16_CC_F;
     let m0 = cc0 * CAM16_F_L_4;
     let jp = (1.0 + 100.0 * UCS_C1) * jj0 / (1.0 + UCS_C1 * jj0);
     let mp = (1.0 / UCS_C2) * log(1.0 + UCS_C2 * m0);
@@ -247,13 +253,13 @@ fn compress_cam16ucs(rgb: vec3<f32>) -> vec3<f32> {
     var sqrt_j_prime = sqrt(max(jj0, 1.1920929e-7) / 100.0);
     var a_resp = a_resp0;
     if !l_unchanged {
-        jj = l / ((1.0 + 100.0 * UCS_C1) - UCS_C1 * l);
+        jj = max(0.0, l) / max((1.0 + 100.0 * UCS_C1) - UCS_C1 * l, 1.1920929e-7);
         sqrt_j_prime = sqrt(max(jj, 1.1920929e-7) / 100.0);
         a_resp = CAM16_A_W * pow(jj / 100.0, 1.0 / CAM16_CZ);
     }
     let m = (exp(UCS_C2 * c_new) - 1.0) / UCS_C2;
     let cc = m / CAM16_F_L_4;
-    let t = pow(cc / (sqrt_j_prime * CAM16_CC_F), 1.0 / 0.9);
+    let t = pow(max(cc, 0.0) / (sqrt_j_prime * CAM16_CC_F), 1.0 / 0.9);
     let p2 = a_resp / CAM16_N_BB + 0.305;
     var a = 0.0;
     var b = 0.0;

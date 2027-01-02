@@ -2278,7 +2278,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
     } else { None };
     let identity_ms=start.elapsed().as_secs_f64()*1000.;
     let device_start=Instant::now();
-    let gpu=crate::mobile::full_chain_gpu().filter(|g|g.is_healthy()).ok_or_else(||err(if crate::mobile::full_chain_unsupported(){"GPU_UNSUPPORTED_ADAPTER"}else{"GPU_UNAVAILABLE"}))?;
+    let gpu=crate::mobile::full_chain_gpu().filter(|g|g.is_healthy()).ok_or_else(||err("GPU_UNAVAILABLE"))?;
     let descriptors_before = gpu.thread_binding_counts();
     let mut p=params.clone();
     let mut stages=vec![

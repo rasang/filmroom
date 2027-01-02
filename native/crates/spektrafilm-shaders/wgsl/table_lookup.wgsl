@@ -25,6 +25,7 @@ struct Params {
 
 fn interp_channel(xq: f32, channel: u32) -> f32 {
     let k = params.k;
+    if k > arrayLength(&table_x) || k > arrayLength(&table_y) / 3u { return 0.0; }
     if k == 0u {
         return xq;
     }
@@ -51,10 +52,12 @@ fn interp_channel(xq: f32, channel: u32) -> f32 {
             hi = mid;
         }
     }
+    lo = min(lo, k - 2u);
     let xa_lo = table_x[lo];
     let xa_hi = table_x[lo + 1u];
     let dx = xa_hi - xa_lo;
-    let frac = select(0.0, (xq - xa_lo) / dx, dx != 0.0);
+    var frac = 0.0;
+    if dx != 0.0 { frac = (xq - xa_lo) / dx; }
     let y0 = table_y[lo * 3u + channel];
     let y1 = table_y[(lo + 1u) * 3u + channel];
     return y0 + frac * (y1 - y0);

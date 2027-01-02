@@ -140,7 +140,9 @@ impl ComputeBackend for CpuBackend {
     }
 
     fn gaussian_blur(&self, img: &ImageBuf, sigma: f32) -> ImageBuf {
-        if sigma <= 0.0 {
+        // The separable kernel needs an edge sample on each axis. A
+        // zero-area fallback must retain the original empty extent.
+        if img.width == 0 || img.height == 0 || sigma <= 0.0 {
             return img.clone();
         }
         spektrafilm_math::gaussian::gaussian_blur(img, sigma)

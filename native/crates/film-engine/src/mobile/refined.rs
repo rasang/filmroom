@@ -442,6 +442,12 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     // Quarantine and cancellation take precedence over any rendering error or
     // caught panic. Never start a CPU fallback or a second high-res GPU attempt.
     check_cancellation(engine,generation)?;
+    // A retired device is eligible for ordinary DETAIL only after the
+    // completion guard above. Preserve explicit data errors and cancellation.
+    if !gpu.is_healthy() && !matches!(&attempt,Ok(Err(e)) if e.code!="GPU_EXECUTION_FAILED") {
+        gpu_completion_guard()?;
+        return Err(error("GPU_UNAVAILABLE"));
+    }
     let (pixels, candidate)=attempt.map_err(|_|error("GPU_EXECUTION_FAILED"))??;
     let batches=gpu.thread_submits().saturating_sub(submits);
     if (batches==0) != (mode=="brightness") {return Err(error("GPU_EXECUTION_FAILED"));}
